@@ -3,5 +3,4 @@ dist
 .git
 .github
 Docs/Screenshots
-*.log
-.DS_Store
+Docs/Monetization
