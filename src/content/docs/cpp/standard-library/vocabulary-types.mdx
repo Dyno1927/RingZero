@@ -1,0 +1,515 @@
+---
+title: "Vocabulary Types (<optional>, <variant>, <expected>)"
+description: "Memory layout, discriminant alignment, zero-allocation sum types, and exception-free error handling in modern C++."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Traditional C and legacy C++ APIs communicate absence, polymorphism, and failure through ad-hoc conventions: sentinel values (`nullptr`, `-1`, `0xFFFFFFFF`), raw `union`s paired with manual enum tags, output parameters, or C++ exceptions. Every one of those patterns leaks invariants at API boundaries. Sentinels steal valid bit patterns from the domain (`int` returning `-1` cannot distinguish an error from a valid negative offset); untagged unions invite silent type confusion; and exceptions require `.eh_frame` unwind tables, RTTI metadata, and heap-allocated exception objects that are banned in kernels, drivers, embedded firmware, and `-fno-exceptions` game engines.
+
+Modern C++ replaces these patterns with **vocabulary types**: `std::optional<T>`, `std::variant<Ts...>`, and `std::expected<T, E>`. They bring algebraic **sum types** to C++ with **value semantics** and **zero heap allocations**—everything lives inline on the stack or inside the enclosing struct.
+
+<Aside type="tip">
+  When designing systems interfaces, I treat vocabulary types as the default
+  currency across module boundaries. They force the caller to confront absence,
+  alternative states, and failure paths directly in the type system without
+  touching the free store.
+</Aside>
+
+---
+
+## `std::optional<T>` (C++17)
+
+`std::optional<T>` models a value that may or may not exist without inventing magic sentinel constants or allocating a `T*` on the heap.
+
+### Memory Layout & Alignment Padding
+
+Internally, `std::optional<T>` is a struct containing an uninitialized `union` (so `T` does not need to be default-constructible when the optional is empty) followed by a `bool` discriminant flag (`has_value`), plus any tail padding required to satisfy `alignof(T)`:
+
+```cpp
+// Conceptual ABI layout (libstdc++ / libc++ on 64-bit platforms)
+template <typename T>
+struct OptionalLayout
+{
+    union
+    {
+        char dummy;
+        T value;
+    };
+    bool hasValue;
+    // Tail padding inserted here to align total size to alignof(T)
+};
+```
+
+Because `sizeof(struct)` must be a multiple of the struct's alignment, adding a single 1-byte `bool` after an 8-byte aligned payload forces the compiler to insert **7 bytes of tail padding**.
+
+```text
+std::optional<uint64_t> — 16 bytes (alignof == 8):
+┌─────────────────────────┬──────────┬───────────────────────────────┐
+│ uint64_t payload (8 B)  │ bool (1B)│ tail padding (7 B)            │
+└─────────────────────────┴──────────┴───────────────────────────────┘
+ 0                       8 8        9 9                            16
+
+std::optional<uint8_t> — 2 bytes (alignof == 1):
+┌─────────────────────────┬──────────┐
+│ uint8_t payload (1 B)   │ bool (1B)│  (0 B padding)
+└─────────────────────────┴──────────┘
+ 0                       1 1        2
+```
+
+Two important rules follow from this layout:
+
+1. **No null-pointer optimization**: Unlike Rust's `Option<NonNull<T>>` or `Option<&T>`, `std::optional<T*>` does **not** use `nullptr` as the empty state; `sizeof(std::optional<void*>)` is 16 bytes on x86-64.
+2. **No reference specialization in C++17–C++23**: `std::optional<T&>` is ill-formed prior to C++26. Use `T*` (when `nullptr` unambiguously means absent) or `std::optional<std::reference_wrapper<T>>`.
+
+### In-Place Construction (`std::in_place`)
+
+If `T` is neither copyable nor movable (such as `std::mutex`, `std::atomic`, or a pinned DMA descriptor), returning or assigning a temporary won't compile. Passing `std::in_place`—or calling `.emplace(args...)`—constructs `T` directly inside the union's storage via placement `new`:
+
+```cpp
+struct PinnedLock
+{
+    std::mutex mtx;
+    uint32_t tag;
+
+    explicit PinnedLock(uint32_t t) : tag(t) {}
+    PinnedLock(const PinnedLock&) = delete;
+    PinnedLock& operator=(const PinnedLock&) = delete;
+};
+
+// Constructed directly in optional's buffer — zero moves, zero copies
+std::optional<PinnedLock> lock(std::in_place, 42u);
+```
+
+### Dereferencing & Access Semantics
+
+| Accessor                 | Empty Behavior                    | Cost / Exception Safety              | When to Use                                               |
+| :----------------------- | :-------------------------------- | :----------------------------------- | :-------------------------------------------------------- |
+| `*opt` / `opt->m`        | **Undefined Behavior**            | Zero overhead, `noexcept`            | Only immediately after an explicit `if (opt)` check       |
+| `opt.value()`            | Throws `std::bad_optional_access` | Branch + exception machinery         | Codebases using exceptions that want a hard runtime guard |
+| `opt.value_or(fallback)` | Returns `fallback` by value       | Branch; constructs fallback if empty | Providing a cheap default without mutating `opt`          |
+
+<Aside type="caution">
+  Never call `*opt` without proving `opt.has_value()` on the dominating
+  control-flow path. Under `-O2`/`-O3`, the compiler assumes dereferencing an
+  empty optional cannot happen and may silently elide surrounding null checks.
+</Aside>
+
+### C++23 Monadic Operations
+
+C++17 required nested `if (opt)` pyramids to chain optional-producing steps. C++23 adds three monadic member functions directly to `std::optional<T>`:
+
+- **`transform(f)`**: Applies `f(T) -> U` if engaged, wrapping the result in `std::optional<std::remove_cv_t<U>>`. Empty optional propagates unchanged.
+- **`and_then(f)`**: Applies `f(T) -> std::optional<U>` if engaged, flattening the result (monadic bind). Use when the next step can itself fail/return empty.
+- **`or_else(f)`**: Invokes `f() -> std::optional<T>` if empty to recover with an alternative computation; passes an engaged optional straight through.
+
+```cpp
+std::optional<uint16_t> lookupPortFromEnv() noexcept;
+std::optional<uint16_t> parsePort(uint16_t raw) noexcept;
+std::optional<uint16_t> defaultPort() noexcept;
+
+// Zero nested branches: short-circuits cleanly if any step returns std::nullopt
+std::optional<uint16_t> port = lookupPortFromEnv()
+                                   .and_then(parsePort)
+                                   .transform([](uint16_t p) -> uint16_t { return p + 1; })
+                                   .or_else(defaultPort);
+```
+
+---
+
+## `std::variant<Ts...>` (C++17)
+
+`std::variant<Ts...>` is a type-safe **tagged union** over a closed, compile-time set of types. It stores at most one active alternative at a time inside inline storage, making it ideal for protocol frames, AST nodes, state-machine states, and event queues without virtual dispatch (`vtable` pointers) or heap allocations.
+
+### Memory Layout & Discriminant Size
+
+A `std::variant<Ts...>` lays out:
+
+1. An aligned raw storage buffer sized `max(sizeof(Ts)...)` with alignment `max(alignof(Ts)...)`.
+2. A discriminant index (`index()`) tracking which alternative is active (or `std::variant_npos` if valueless).
+3. Tail padding to align the total struct size to `max(alignof(Ts)...)`.
+
+Standard library implementations (libstdc++ and libc++) pack the discriminant into the **smallest unsigned integer type** large enough to represent `sizeof...(Ts) + 1` states (typically `uint8_t` for fewer than 255 alternatives, `uint16_t` up to 65,534, and `size_t` beyond).
+
+```text
+Example: using Packet = std::variant<ConnectMsg, PayloadMsg, DisconnectMsg>;
+         (ConnectMsg: 4B/align 4, PayloadMsg: 16B/align 8, DisconnectMsg: 1B/align 1)
+
+std::variant<ConnectMsg, PayloadMsg, DisconnectMsg> — 24 bytes (alignof == 8):
+┌─────────────────────────────────────────────────┬───────────┬─────────────────────┐
+│ Aligned Storage Buffer (16 B, alignas(8))       │ uint8_t   │ tail padding (7 B)  │
+│ max(sizeof(Ts)...) = sizeof(PayloadMsg)         │ index(1B) │                     │
+└─────────────────────────────────────────────────┴───────────┴─────────────────────┘
+ 0                                              16 16       17 17                  24
+```
+
+### Safe Inspection & Access
+
+- **`std::holds_alternative<T>(v)`**: Returns `bool` indicating whether `T` is currently active.
+- **`std::get<T>(v)` / `std::get<I>(v)`**: Returns a reference to the active alternative, or throws `std::bad_variant_access` on mismatch.
+- **`std::get_if<T>(&v)`**: Takes a **pointer** to the variant and returns `T*` (`nullptr` if `v` is null or holds a different alternative). This is the standard non-throwing check in `-fno-exceptions` builds.
+
+```cpp
+if (const auto* payload = std::get_if<PayloadMsg>(&pkt))
+{
+    processBytes(payload->seq, payload->bytes);
+}
+```
+
+### Pattern Matching with `std::visit` & `Overloaded`
+
+For exhaustive dispatch across all alternatives, pair `std::visit` with the classic `Overloaded` variadic inheritance idiom. Because every alternative in `Ts...` must match a callable overload, adding a new message type to the `variant` triggers a **compile error** at every unhandled `std::visit` call site—eliminating silent `default:` bugs.
+
+```cpp
+template <class... Ts>
+struct Overloaded : Ts...
+{
+    using Ts::operator()...;
+};
+
+// Deduction guide (required in C++17; optional for aggregates in C++20)
+template <class... Ts>
+Overloaded(Ts...) -> Overloaded<Ts...>;
+
+std::visit(
+    Overloaded{
+        [](const ConnectMsg& m)    { logConnect(m.peerId); },
+        [](const PayloadMsg& m)    { processBytes(m.seq, m.bytes); },
+        [](const DisconnectMsg& m) { logDisconnect(m.reason); },
+    },
+    pkt);
+```
+
+Under the hood, `std::visit` generates a static jump table (or function-pointer dispatch array) indexed directly by `v.index()`, giving $O(1)$ dispatch with no heap indirection.
+
+### The `valueless_by_exception` Trap
+
+Unlike Rust enums, `std::variant` has a degenerate empty state where `v.valueless_by_exception()` is `true` and `v.index() == std::variant_npos`.
+
+**Why it happens**: Suppose `v` currently holds type `A`, and you replace it with type `B` via `v = B(...)` or `v.emplace<B>(...)`. Because both alternatives share the same raw storage buffer, `v` must destroy `A` **before** constructing `B` in place. If `B`'s constructor (or move constructor during assignment) throws an exception after `A` has already been destroyed, `v` holds neither `A` nor `B`. Its only safe state is `variant_npos`.
+
+```text
+v holds A ──▶ ~A() runs ──▶ B(...) throws! ──▶ storage uninitialized ──▶ index = variant_npos
+```
+
+Once a variant becomes valueless, calling `std::get` or `std::visit` throws `std::bad_variant_access` (or terminates under `-fno-exceptions`).
+
+**How to prevent it**:
+
+1. **Mark move constructors `noexcept`**: When assigning `v = B(...)`, if `B` is `std::is_nothrow_move_constructible_v`, the implementation constructs a temporary `B` _first_; if that throws, `A` remains untouched. Only after `B` is built does it destroy `A` and move-construct `B` (which cannot throw).
+2. **Enforce it at compile time**:
+
+```cpp
+static_assert(std::is_nothrow_move_constructible_v<ConnectMsg>);
+static_assert(std::is_nothrow_move_constructible_v<PayloadMsg>);
+static_assert(std::is_nothrow_move_constructible_v<DisconnectMsg>);
+```
+
+3. **Keep `emplace` throwing constructors out of critical state**: `v.emplace<B>(args...)` constructs `B` directly in place, so even a `noexcept`-movable `B` can still leave `v` valueless if `B(args...)` throws. In exception-enabled code where constructors can fail, either build the object before assigning or check `if (v.valueless_by_exception())`.
+
+---
+
+## `std::expected<T, E>` (C++23)
+
+`std::expected<T, E>` brings Rust's `Result<T, E>` semantics into standard C++. It represents either an expected success value of type `T` or an unexpected error value of type `E`, packed into a single inline tagged union with **zero heap allocation** and **zero stack unwinding**.
+
+In systems code—kernel-adjacent daemons, device drivers, embedded controllers, and real-time engines compiled with `-fno-exceptions`—`std::expected` cleanly replaces `errno`, negative `int` error codes, and out-parameter signatures like `bool readPacket(Packet& out, ErrorCode& err)`.
+
+### Layout & `std::expected<void, E>`
+
+`std::expected<T, E>` is conceptually a two-state `variant<T, E>` with a `bool has_value` flag, optimized specifically for the success-vs-error dichotomy:
+
+```text
+std::expected<uint16_t, IoError> (IoError is uint8_t) — 4 bytes (alignof == 2):
+┌──────────────────────────────┬──────────┬────────────┐
+│ union { uint16_t; IoError; } │ bool (1B)│ pad (1 B)  │
+└──────────────────────────────┴──────────┴────────────┘
+ 0                            2 2        3 3          4
+
+std::expected<void, IoError> — 2 bytes (alignof == 1):
+┌────────────────────┬──────────┐
+│ IoError (1 B)      │ bool (1B)│
+└────────────────────┴──────────┘
+ 0                  1 1        2
+```
+
+Notice the `std::expected<void, E>` partial specialization: for side-effecting operations that return nothing on success (`flush()`, `bindSocket()`, `initDevice()`), `T = void` avoids awkward dummy return types like `std::expected<std::monostate, E>`. On success you simply `return {};`, and on failure you `return std::unexpected(err);`.
+
+### Monadic Error Chaining
+
+Like `std::optional`, `std::expected<T, E>` ships with C++23 monadic combinators so you can build linear data pipelines without repetitive `if (!res) return std::unexpected(res.error());` boilerplate:
+
+- **`.and_then(f)`**: If engaged, runs `f(T) -> std::expected<U, E>` (`E` must match). On error, short-circuits and forwards `E`.
+- **`.transform(f)`**: If engaged, transforms `T -> U` and re-wraps into `std::expected<U, E>`.
+- **`.transform_error(f)`**: If in error state, maps `E1 -> E2` (ideal for translating raw POSIX `errno` integers or Win32 `DWORD`s into typed domain enums).
+- **`.or_else(f)`**: If in error state, runs `f(E1) -> std::expected<T, E2>` to recover or enrich the error.
+
+```cpp
+std::expected<std::string_view, int> readRawConfig(std::string_view path) noexcept;
+IoError mapErrno(int sysErr) noexcept;
+std::expected<uint16_t, IoError> parsePort(std::string_view raw) noexcept;
+
+// Reads raw bytes (errno on failure), lifts int -> IoError, then parses port
+auto portResult = readRawConfig("/etc/app.conf")
+                      .transform_error(mapErrno)
+                      .and_then(parsePort);
+```
+
+### `std::optional` vs `std::expected` vs Exceptions
+
+| Property                           | `std::optional<T>`                     | `std::expected<T, E>`                    | C++ Exceptions (`throw`)                                          |
+| :--------------------------------- | :------------------------------------- | :--------------------------------------- | :---------------------------------------------------------------- |
+| **Carries failure reason**         | No (only engaged / empty)              | Yes (`E` payload)                        | Yes (arbitrary exception object)                                  |
+| **Memory overhead**                | `sizeof(T) + bool + pad`               | `max(sizeof(T), sizeof(E)) + bool + pad` | Heap allocation (`__cxa_allocate_exception`) + `.eh_frame` tables |
+| **Control-flow cost (error path)** | Branch on `bool` (nanoseconds)         | Branch on `bool` (nanoseconds)           | Stack unwinding + RTTI matching (microseconds)                    |
+| **`-fno-exceptions` safe**         | Yes (if avoiding `.value()`)           | Yes (if avoiding `.value()`)             | No (disabled entirely)                                            |
+| **Ignorable by caller**            | Easy if function lacks `[[nodiscard]]` | Easy if function lacks `[[nodiscard]]`   | Forces catch or `std::terminate`                                  |
+
+<Aside type="note">
+  Because the C++23 standard does not mandate `[[nodiscard]]` on `std::expected`
+  itself, I always annotate functions returning `std::expected` or
+  `std::optional` with `[[nodiscard]]` so silently dropping an error becomes a
+  compiler warning/error.
+</Aside>
+
+---
+
+## Systems Guidelines & Trade-offs
+
+Vocabulary types are zero-heap, **not** zero-cost. Before dropping them into hot loops or million-element buffers, check their memory density and ABI behavior.
+
+### High-Cardinality Collections & Padding Bloat
+
+Putting `std::optional<int32_t>` inside a `std::vector` doubles your memory footprint:
+
+- `sizeof(int32_t)` = 4 bytes
+- `sizeof(std::optional<int32_t>)` = **8 bytes** (4-byte int + 1-byte `bool` + 3 bytes padding = **100% overhead**)
+
+Over 10 million elements, that wastes 40 MB of RAM and cuts L1/L2 cache line utilization in half (8 elements per 64-byte cache line instead of 16).
+
+For dense, high-cardinality arrays (ECS component pools, telemetry columns, database pages), reach for two standard systems patterns instead:
+
+1. **Structure-of-Arrays (SoA) with a packed bitset**: Store a contiguous `std::vector<int32_t>` alongside a `std::vector<uint64_t>` validity bitmask. Presence metadata drops from **32 bits/element** to **1 bit/element**—a 32x reduction—while keeping the payload array densely packed for SIMD scans.
+2. **Niche / Sentinel Wrapper**: If a domain already has an impossible bit pattern (e.g., `UINT32_MAX` for an entity ID, `-1` for a POSIX file descriptor, quiet `NaN` for a sensor reading), wrap that sentinel inside a tiny 4-byte struct exposing an `optional`-like API (`has_value()`, `operator*`) with **zero size overhead**.
+
+### Pass-by-Value vs Pass-by-Reference Conventions
+
+Follow the platform ABI and payload size when passing or returning vocabulary types:
+
+- **Small, trivially copyable types ($\le 16$ bytes on x86-64 SysV ABI)**: Pass and return **by value**. For instance, `std::expected<uint64_t, IoError>` (16 bytes) or `std::optional<uint32_t>` (8 bytes) fit directly inside two general-purpose CPU registers (`RAX` + `RDX`), avoiding pointer indirection and aliasing barriers.
+- **Large or non-trivial types (`> 16` bytes or owning buffers/strings)**:
+  - Take read-only inputs by **`const&`** (`const std::optional<Config>&`).
+  - Take sink parameters **by value + `std::move`**, or `&&` when forwarding.
+  - **Watch out for monadic chains on huge `T`**: Chaining four `.and_then()` calls on a `std::expected<BigFrame4KB, Err>` can repeatedly move or copy 4 KB structs on the stack if the optimizer cannot elide every intermediate frame. For multi-kilobyte payloads, keep the payload behind a pointer/handle (`std::unique_ptr<BigFrame>`, `std::span<std::byte>`) or write into a caller-supplied output buffer and return `std::expected<size_t, Err>`.
+
+---
+
+## Complete Buildable Example (C++23)
+
+The following self-contained program exercises `std::in_place` construction for non-movable types, `std::variant` with exhaustive `Overloaded` visitation, and C++23 `std::optional` / `std::expected` monadic pipelines. It builds cleanly under both standard C++23 and `-fno-exceptions`.
+
+```cpp
+#include <cerrno>
+#include <cstdint>
+#include <expected>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <string_view>
+#include <type_traits>
+#include <variant>
+
+// --- 1. Exhaustive Visitor Helper ---
+template <class... Ts>
+struct Overloaded : Ts...
+{
+    using Ts::operator()...;
+};
+
+template <class... Ts>
+Overloaded(Ts...) -> Overloaded<Ts...>;
+
+// --- 2. Non-Movable Type Constructed In-Place ---
+struct PinnedLock
+{
+    std::mutex mtx;
+    uint32_t tag;
+
+    explicit PinnedLock(uint32_t t) : tag(t) {}
+    PinnedLock(const PinnedLock&) = delete;
+    PinnedLock& operator=(const PinnedLock&) = delete;
+};
+
+// --- 3. Zero-Heap Protocol Variant ---
+struct ConnectMsg
+{
+    uint32_t peerId;
+};
+
+struct PayloadMsg
+{
+    uint64_t seq;
+    uint16_t bytes;
+};
+
+struct DisconnectMsg
+{
+    uint8_t reason;
+};
+
+using Packet = std::variant<ConnectMsg, PayloadMsg, DisconnectMsg>;
+
+// Guarantee no valueless_by_exception during assignment
+static_assert(std::is_nothrow_move_constructible_v<ConnectMsg>);
+static_assert(std::is_nothrow_move_constructible_v<PayloadMsg>);
+static_assert(std::is_nothrow_move_constructible_v<DisconnectMsg>);
+
+// --- 4. Domain Error & C++23 std::expected Pipeline ---
+enum class IoError : uint8_t
+{
+    NotFound,
+    PermissionDenied,
+    InvalidFormat,
+    OutOfRange
+};
+
+constexpr std::string_view toString(IoError err) noexcept
+{
+    switch (err)
+    {
+        case IoError::NotFound:
+            return "not found";
+        case IoError::PermissionDenied:
+            return "permission denied";
+        case IoError::InvalidFormat:
+            return "invalid format";
+        case IoError::OutOfRange:
+            return "out of range";
+    }
+    return "unknown";
+}
+
+constexpr IoError mapErrno(int sysErr) noexcept
+{
+    switch (sysErr)
+    {
+        case ENOENT:
+            return IoError::NotFound;
+        case EACCES:
+        case EPERM:
+            return IoError::PermissionDenied;
+        default:
+            return IoError::InvalidFormat;
+    }
+}
+
+[[nodiscard]] std::expected<std::string_view, int> readRawConfig(std::string_view path) noexcept
+{
+    if (path.empty())
+    {
+        return std::unexpected(ENOENT);
+    }
+    if (path == "/root/secret")
+    {
+        return std::unexpected(EACCES);
+    }
+    return "port=8080";
+}
+
+[[nodiscard]] std::expected<uint16_t, IoError> parsePort(std::string_view raw) noexcept
+{
+    if (!raw.starts_with("port="))
+    {
+        return std::unexpected(IoError::InvalidFormat);
+    }
+    raw.remove_prefix(5);
+
+    uint32_t val = 0;
+    for (char ch : raw)
+    {
+        if (ch < '0' || ch > '9')
+        {
+            return std::unexpected(IoError::InvalidFormat);
+        }
+        val = val * 10 + static_cast<uint32_t>(ch - '0');
+        if (val > 65535)
+        {
+            return std::unexpected(IoError::OutOfRange);
+        }
+    }
+    return static_cast<uint16_t>(val);
+}
+
+[[nodiscard]] std::optional<uint16_t> lookupOverridePort(bool enabled) noexcept
+{
+    if (!enabled)
+    {
+        return std::nullopt;
+    }
+    return uint16_t{9000};
+}
+
+int main()
+{
+    // Verified layout sizes on 64-bit x86-64 (libstdc++ / libc++)
+    static_assert(sizeof(std::optional<uint8_t>) == 2);
+    static_assert(sizeof(std::optional<uint64_t>) == 16);
+    static_assert(sizeof(Packet) == 24);
+    static_assert(sizeof(std::expected<uint16_t, IoError>) == 4);
+    static_assert(sizeof(std::expected<void, IoError>) == 2);
+
+    // 1. Construct non-movable mutex-bearing struct in-place
+    std::optional<PinnedLock> lock(std::in_place, 42u);
+    {
+        std::lock_guard guard(lock->mtx);
+        std::cout << "Locked tag: " << lock->tag << '\n';
+    }
+
+    // 2. C++23 optional monadic pipeline
+    auto effectivePort = lookupOverridePort(true)
+                             .transform([](uint16_t p) -> uint16_t { return static_cast<uint16_t>(p + 1); })
+                             .or_else([]() -> std::optional<uint16_t> { return uint16_t{8080}; });
+    std::cout << "Effective port: " << *effectivePort << '\n';
+
+    // 3. Exhaustive std::variant dispatch
+    Packet pkt = PayloadMsg{.seq = 1024, .bytes = 512};
+    std::visit(
+        Overloaded{
+            [](const ConnectMsg& m) { std::cout << "Connect peer=" << m.peerId << '\n'; },
+            [](const PayloadMsg& m) { std::cout << "Payload seq=" << m.seq << " bytes=" << m.bytes << '\n'; },
+            [](const DisconnectMsg& m) { std::cout << "Disconnect reason=" << +m.reason << '\n'; },
+        },
+        pkt);
+
+    // 4. C++23 std::expected error-mapping & monadic chaining
+    auto portResult = readRawConfig("/etc/app.conf")
+                          .transform_error(mapErrno)
+                          .and_then(parsePort);
+
+    if (portResult)
+    {
+        std::cout << "Configured port: " << *portResult << '\n';
+    }
+    else
+    {
+        std::cout << "Config error: " << toString(portResult.error()) << '\n';
+    }
+
+    auto errResult = readRawConfig("/root/secret")
+                         .transform_error(mapErrno)
+                         .and_then(parsePort);
+    if (!errResult)
+    {
+        std::cout << "Expected failure: " << toString(errResult.error()) << '\n';
+    }
+
+    return 0;
+}
+```
+
+Compile and run with `-fno-exceptions` to verify zero exception dependency:
+
+```bash
+clang++ -std=c++23 -O2 -fno-exceptions -Wall -Wextra -Werror vocabulary_demo.cpp -o vocabulary_demo
+./vocabulary_demo
+```

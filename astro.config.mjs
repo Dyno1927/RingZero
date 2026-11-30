@@ -181,6 +181,22 @@ export default defineConfig({
                   label: "Containers & Views",
                   slug: "cpp/standard-library/containers-and-views",
                 },
+                {
+                  label: "<algorithm> & Execution Policies",
+                  slug: "cpp/standard-library/algorithms",
+                },
+                {
+                  label: "<chrono> & Time Models",
+                  slug: "cpp/standard-library/chrono",
+                },
+                {
+                  label: "Vocabulary Types (<optional>, <variant>, <expected>)",
+                  slug: "cpp/standard-library/vocabulary-types",
+                },
+                {
+                  label: "<filesystem> & System Paths",
+                  slug: "cpp/standard-library/filesystem",
+                },
               ],
             },
             {

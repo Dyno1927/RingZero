@@ -1,0 +1,350 @@
+---
+title: "<algorithm> & Execution Policies"
+description: "Algorithm complexity guarantees, sorting internals, partitioning, binary search mechanics, and C++17 parallel execution policies."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+The C++ `<algorithm>` and `<numeric>` headers are built around a simple, ruthless idea: separate **data layout** from **control flow** using iterators, and let the compiler specialize every combination at compile time. When I reach for `std::sort`, `std::partition`, or `std::lower_bound`, I am not calling a type-erased library function across an ABI boundary—I am instantiating a custom loop tailored to the exact memory layout and comparator type in play.
+
+---
+
+## Zero-Cost Abstractions & Iterator Decoupling
+
+In C, generic algorithms like `qsort()` erase element types behind `void *` and invoke a comparator through a function pointer on every single comparison:
+
+```c
+// C qsort: indirect call through function pointer at every comparison
+int compareInts(const void *a, const void *b) {
+    int lhs = *(const int *)a;
+    int rhs = *(const int *)b;
+    return (lhs > rhs) - (lhs < rhs);
+}
+qsort(buffer, count, sizeof(int), compareInts);
+```
+
+That indirect `call` instruction blocks inlining, prevents SIMD vectorization, and forces elements to move via byte-by-byte `memcpy` loops sized only at runtime.
+
+C++ eliminates that boundary. If you have `M` containers and `N` algorithms, iterators collapse an `M * N` implementation matrix down to `M + N`. Because the algorithm is a template parameterized on the iterator type and callable comparator, the compiler sees the element size, stride, and comparison logic simultaneously—turning a lambda like `[](int a, int b) { return a < b; }` into a single `cmp` instruction inside a register loop.
+
+---
+
+## Iterator Categories & Complexity Guarantees
+
+Algorithms do not operate on containers; they operate on half-open ranges `[first, last)`. The capabilities of the iterator determine both **which algorithms compile** and **what time complexity you actually pay**.
+
+```text
+Iterator Capability Hierarchy (weakest ──────────────────────────► strongest)
+
+  Input ──► Forward ──► Bidirectional ──► Random Access ──► Contiguous (C++20)
+  (*it)     (multi-     (++it, --it)      (it + n, it[n],   (adjacent in RAM;
+            pass)                         it2 - it1, O(1))  std::to_address(it))
+```
+
+| Category               | Core Operations                          | Typical Containers                        | Complexity Impact                                                |
+| :--------------------- | :--------------------------------------- | :---------------------------------------- | :--------------------------------------------------------------- |
+| **Input**              | Single-pass read, `++it`                 | `std::istream_iterator`                   | `O(N)` traversal; cannot re-read elements                        |
+| **Output**             | Single-pass write, `++it`                | `std::back_inserter`                      | Sink only; no comparison or multi-pass                           |
+| **Forward**            | Multi-pass read/write, `++it`            | `std::forward_list`, `std::unordered_map` | Minimum requirement for C++17 parallel policies                  |
+| **Bidirectional**      | `++it` and `--it`                        | `std::list`, `std::set`, `std::map`       | Enables `std::reverse` and Hoare `std::partition`                |
+| **Random Access**      | `it + n`, `it - n`, `it2 - it1`, `it[n]` | `std::deque`                              | `O(1)` `std::distance` & `std::advance`; required by `std::sort` |
+| **Contiguous (C++20)** | Raw address adjacency (`T *`)            | `std::vector`, `std::array`, `std::span`  | Enables `memmove`/`memcpy` lowering and SIMD loads               |
+
+### How Iterator Tags Change Runtime Complexity
+
+Standard algorithms inspect iterator tags (via tag dispatch, `if constexpr`, or C++20 concepts like `std::random_access_iterator`) to pick fundamentally different implementations:
+
+1. **`std::distance(first, last)` and `std::advance(it, n)`**:
+   - On Random Access / Contiguous iterators: compiles to `last - first` or `it += n` (**`O(1)`**, single `sub`/`add` instruction).
+   - On Input / Forward / Bidirectional iterators: compiles to a `while` loop incrementing `++first` node by node (**`O(N)`** pointer-chasing across heap nodes).
+2. **`std::lower_bound` on a linked list**:
+   - The C++ standard guarantees `O(log N)` **comparisons**, not `O(log N)` **wall-clock steps**. Calling `std::lower_bound` on `std::list` performs `O(log N)` comparisons, but `std::advance` still walks `N/2 + N/4 + ... = N` linked-list pointers—degrading total runtime to `O(N)` cache misses.
+
+<Aside type="note" title="Contiguous Iterators Enable Byte-Level Lowering">
+  Since C++20, `std::contiguous_iterator` guarantees that `*(it + n)` lives at
+  `std::to_address(it) + n` in virtual memory. Standard library implementations
+  use this guarantee inside `std::copy`, `std::move`, and `std::fill` for
+  trivially copyable types to lower directly into `std::memmove` or `memset`
+  instead of element-by-element loops.
+</Aside>
+
+---
+
+## Sorting Mechanics & Internals
+
+### `std::sort`: Introsort Architecture
+
+Pure Quicksort averages `O(N log N)`, exhibits stellar L1/L2 cache locality, and operates in-place—but pathological inputs (like median-of-three killer sequences) drive it to `O(N^2)` stack depth and quadratic comparisons. To eliminate that cliff, `std::sort` implements **Introsort** (Introspective Sort, David Musser 1997).
+
+```text
+std::sort(first, last) ──► [ depth_limit = 2 * floor(log2(N)) ]
+                                      │
+          ┌───────────────────────────┴───────────────────────────┐
+          ▼                                                       ▼
+  Partition size > 16                                     Partition size <= 16
+          │                                                       │
+          ├──► depth_limit == 0? ──(YES)──► std::partial_sort     └──► Defer to final
+          │                                 (Heapsort fallback,        Insertion Sort pass
+          │                                  O(N log N) worst)         (guarded first 16,
+          ▼ (NO)                                                        unguarded rest)
+  Median-of-Three Pivot
+  + Hoare Partition
+  + Recurse (depth_limit - 1)
+```
+
+In `libstdc++` (GCC), Introsort combines three algorithms:
+
+1. **Median-of-Three Quicksort**: Selects the median of `*first`, `*(first + len / 2)`, and `*(last - 1)` as the pivot. This defeats pre-sorted and reverse-sorted inputs immediately.
+2. **Heapsort Fallback (`2 * floor(log2(N))`)**: Each recursion decrements a `depth_limit` initialized to `2 * floor(log2(N))`. If a subrange hits `depth_limit == 0`, Introsort aborts Quicksort on that subrange and runs **Heapsort** (`std::make_heap` + `std::sort_heap`), locking worst-case time complexity to `O(N log N)` and bounding stack usage to `O(log N)`.
+3. **Insertion Sort Cutoff (`< 16` elements)**: Quicksort stops recursing once subpartitions shrink to 16 or fewer elements (leaving them locally out of order). A single final sweep runs **Insertion Sort**: a bounds-checked pass over the first 16 elements, followed by an **unguarded insertion sort** across the remaining elements. Because the global minimum is already seated inside the first 16 elements, the inner loop skips the `j > first` boundary check entirely—running tight in L1 cache with minimal branch overhead.
+
+### `std::stable_sort`: Adaptive Mergesort & Memory Fallback
+
+When equal keys must preserve their original relative order, `std::sort` cannot be used. `std::stable_sort` relies on an **adaptive Mergesort** (merging insertion-sorted small runs bottom-up):
+
+- **Fast Path (`O(N)` auxiliary buffer)**: `std::stable_sort` attempts to allocate a temporary scratch buffer of up to `N` elements via `std::get_temporary_buffer` (backed by `::operator new(bytes, std::nothrow)`). When allocation succeeds, merging runs linearly in **`O(N log N)`** time with minimal element moves.
+- **OOM Fallback (`O(N log^2 N)` in-place)**: If the system cannot allocate the scratch buffer (for instance, inside a memory-constrained embedded target or a tight custom arena), `std::stable_sort` does not throw `std::bad_alloc`. It falls back to an **in-place mergesort** powered by `std::rotate`, dropping memory overhead to `O(1)` at the cost of **`O(N (log N)^2)`** time.
+
+| Algorithm           | Time (Avg)   | Time (Worst)                      | Extra Memory             | Stable? | Iterator Req  |
+| :------------------ | :----------- | :-------------------------------- | :----------------------- | :------ | :------------ |
+| `std::sort`         | `O(N log N)` | `O(N log N)`                      | `O(log N)` stack         | No      | Random Access |
+| `std::stable_sort`  | `O(N log N)` | `O(N log N)` / `O(N log^2 N)` OOM | `O(N)` (fallback `O(1)`) | Yes     | Random Access |
+| `std::partial_sort` | `O(N log M)` | `O(N log M)`                      | `O(1)`                   | No      | Random Access |
+| `std::nth_element`  | `O(N)`       | `O(N)` (Introselect)              | `O(1)`                   | No      | Random Access |
+
+### Strict Weak Ordering & Undefined Behavior
+
+Every ordering algorithm in `<algorithm>` requires the comparator `comp(a, b)` to model a **strict weak ordering**:
+
+1. **Irreflexivity**: `comp(a, a)` must always be `false`.
+2. **Asymmetry**: If `comp(a, b)` is `true`, then `comp(b, a)` must be `false`.
+3. **Transitivity**: If `comp(a, b)` and `comp(b, c)` are `true`, then `comp(a, c)` must be `true`.
+4. **Transitivity of Equivalence**: Define `a ~ b` when `!comp(a, b) && !comp(b, a)`. If `a ~ b` and `b ~ c`, then `a ~ c`.
+
+<Aside type="danger" title="The <= Bug: Instant Out-of-Bounds Memory Corruption">
+  Using `<=` instead of `<` in a comparator (`return a.priority <= b.priority;`) violates irreflexivity (`comp(x, x) == true`). In Introsort's unguarded partition and insertion loops, the code assumes `comp(pivot, pivot)` eventually stops the scan at the pivot. When `comp(x, x)` returns `true` across equal elements, the iterator walks straight past `last` into unmapped memory—triggering segfaults or silent heap corruption.
+</Aside>
+
+Floating-point **`NaN`** values also violate strict weak ordering: both `NaN < x` and `x < NaN` evaluate to `false`, making `NaN` appear equivalent to every number simultaneously (`1.0 ~ NaN` and `NaN ~ 2.0`, yet `1.0 < 2.0`). Always sanitize or partition out `NaN` values with `std::isnan` before sorting floats.
+
+---
+
+## Partitioning & Selection
+
+### `std::partition` vs `std::stable_partition`
+
+`std::partition(first, last, pred)` reorders `[first, last)` so every element satisfying `pred(x)` sits before every element failing `pred(x)`, returning the partition boundary iterator.
+
+For Bidirectional and Random Access iterators, implementations use a **Hoare-style two-pointer inward scan** rather than a single-direction Lomuto scan:
+
+```text
+Hoare Two-Pointer Scan (std::partition):
+  [ 8 | 3 | 12 | 5 | 9 | 2 | 14 | 1 ]    pred(x) = (x % 2 == 0) [even first]
+    ▲                              ▲
+    first ──► (skip evens)         ◄── last (skip odds)
+
+  Step 1: first stops at 3 (odd), last stops at 14 (even) ──► swap(3, 14)
+  [ 8 | 14 | 12 | 5 | 9 | 2 | 3 | 1 ]
+              ▲           ▲
+              first       last
+
+  Step 2: first stops at 5 (odd), last stops at 2 (even)  ──► swap(5, 2)
+  [ 8 | 14 | 12 | 2 | 9 | 5 | 3 | 1 ]
+                      ▲
+                      partition point (returns iterator to 9)
+```
+
+From a systems perspective, Hoare's inward scan gives two major wins over Lomuto partitioning:
+
+- **Half the swaps**: Swaps occur only when both ends hit misplaced elements (`<= N/2` swaps worst-case).
+- **Hardware prefetcher friendly**: Two sequential memory streams (ascending `first`, descending `last`) saturate memory bandwidth cleanly without pointer-chasing or unnecessary writes to already-correct elements.
+
+If you need relative order preserved within both halves, use **`std::stable_partition`**. Just like `std::stable_sort`, it allocates an `O(N)` scratch buffer for `O(N)` performance and falls back to `O(N log N)` divide-and-conquer `std::rotate` when memory allocation fails.
+
+### `std::nth_element`: Quickselect & `O(N)` Percentiles
+
+When I want median or tail latency (p50, p95, p99) from a million telemetry samples, sorting the whole buffer wastes `O(N log N)` work. **`std::nth_element(first, nth, last)`** solves selection in **`O(N)`** time and **`O(1)`** space using **Introselect** (Quickselect guarded by a depth limit that falls back to deterministic linear-time/heap selection on adversarial inputs).
+
+After `std::nth_element(v.begin(), v.begin() + k, v.end())` completes:
+
+1. `v[k]` holds the exact element that would sit at index `k` in a fully sorted array.
+2. Every element in `[0, k)` is `<= v[k]` (more strictly, `!comp(v[k], elem)`).
+3. Every element in `(k, N)` is `>= v[k]` (`!comp(elem, v[k])`).
+4. Neither subrange is sorted—which is precisely why it skips the `log N` factor on non-selected subranges.
+
+---
+
+## Binary Search Primitives
+
+All four binary search primitives require `[first, last)` to be **partitioned** with respect to the query value (sorted order satisfies this).
+
+| Function                               | Returns             | Condition Matched                                    |
+| :------------------------------------- | :------------------ | :--------------------------------------------------- |
+| `std::lower_bound(first, last, val)`   | Iterator `it`       | First element where `!(*it < val)` (`*it >= val`)    |
+| `std::upper_bound(first, last, val)`   | Iterator `it`       | First element where `val < *it` (`*it > val`)        |
+| `std::equal_range(first, last, val)`   | `std::pair{lo, hi}` | Half-open range of all elements equivalent to `val`  |
+| `std::binary_search(first, last, val)` | `bool`              | `true` if an equivalent element exists, else `false` |
+
+In systems code, I rarely call `std::binary_search` directly: it discards the iterator it just spent `O(log N)` probes finding. Instead, call `std::lower_bound` and verify equivalence in one extra comparison:
+
+```cpp
+auto it = std::lower_bound(entries.begin(), entries.end(), targetKey);
+if (it != entries.end() && !(targetKey < *it)) {
+    // Found exact match at *it without searching twice
+}
+```
+
+### Microarchitecture: Binary Search vs B-Trees
+
+Asymptotically, binary search is `O(log2 N)` comparisons. On modern CPUs over large arrays (e.g., tens of megabytes of keys that exceed L2/L3 cache), classic binary search hits two brutal hardware walls:
+
+```text
+Classic Binary Search (1 key per probe, power-of-2 strides):
+  Probe 1: [.............................. X ..............................]  DRAM miss (~80ns)
+  Probe 2: [.............. X .............]                                   DRAM miss (~80ns)
+  Probe 3: [...... X .....]                                                   L3/DRAM miss
+  └─► Each step depends on the previous load; 50/50 branch misprediction rate.
+
+In-Memory B-Tree Node (8 x 64-bit keys = 1 x 64-byte cache line):
+  Probe 1: [ k0 | k1 | k2 | k3 | k4 | k5 | k6 | k7 ]  ──► Single cache line load
+            └── SIMD/linear compare evaluates 8 keys in parallel (~1-2ns)
+```
+
+1. **Cache Line Underutilization**: The first ~10–15 probes jump by `N/2`, `N/4`, `N/8`—strides much larger than a 64-byte cache line and 4 KB TLB page. Each probe triggers a serial, data-dependent cache/TLB miss before the next midpoint address is even known.
+2. **Branch Misprediction**: On uniform random queries, whether `target < *mid` is `true` or `false` is an unlearnable 50/50 coin flip. Unless the compiler lowers the step to a branchless conditional move (`cmov`), every misprediction flushes ~15–20 pipeline stages.
+
+For hot read-heavy indices in RAM, an **in-memory B-Tree** (or Eytzinger breadth-first layout) packs multiple keys into a single 64-byte cache line (or 256-byte node), cutting tree height by `log2(B)` and evaluating node keys with predictable SIMD comparisons (`cmov` or vector masks) instead of scalar branch mispredictions.
+
+---
+
+## C++17 Parallel Execution Policies (`<execution>`)
+
+C++17 introduced `<execution>` overloads for ~60 `<algorithm>` and `<numeric>` functions (`std::sort`, `std::for_each`, `std::transform`, `std::reduce`, `std::transform_reduce`, `std::scan`), letting you opt into multi-threading and SIMD vectorization by passing an execution policy as the first argument.
+
+| Policy                      | Standard | Execution Semantics                                    | Allowed Inside Loop                          |
+| :-------------------------- | :------- | :----------------------------------------------------- | :------------------------------------------- |
+| `std::execution::seq`       | C++17    | Single thread, sequential, no interleaving             | Anything valid in normal loops               |
+| `std::execution::par`       | C++17    | Multi-threaded across worker threads                   | Mutexes & atomics allowed (avoid data races) |
+| `std::execution::par_unseq` | C++17    | Multi-threaded **and** interleaved/SIMD on same thread | Vectorizable, lock-free operations **only**  |
+| `std::execution::unseq`     | C++20    | Single thread, interleaved/SIMD vectorization          | Vectorizable, lock-free operations **only**  |
+
+### Why `par_unseq` and `unseq` Forbid Locks and Careless Allocation
+
+Under `std::execution::par`, each iteration runs sequentially on whichever thread owns it—so acquiring a `std::mutex` is legal (though heavy contention will crush scaling).
+
+Under **`std::execution::par_unseq`** and **`std::execution::unseq`**, the compiler and runtime are explicitly permitted to **interleave multiple iterations on the exact same thread** (for example, executing 8 iterations in parallel across AVX2/AVX-512 SIMD lanes, or switching between iterations at arbitrary vector boundaries).
+
+<Aside type="danger" title="Self-Deadlock & Allocator Hazards in par_unseq">
+  If iteration A acquires a non-recursive `std::mutex` on thread 0, and
+  iteration B (interleaved onto thread 0 in the next instruction/lane) tries to
+  acquire that same mutex before iteration A releases it, **thread 0 deadlocks
+  against itself permanently**. Dynamic allocations (`new`, `malloc`,
+  `std::vector::push_back`) carry the same hazard if the allocator acquires
+  internal non-reentrant locks—and they inhibit SIMD vectorization anyway.
+  **Always pre-allocate output buffers before invoking `par_unseq`.**
+</Aside>
+
+### Additional Rules & Backend Realities
+
+1. **Forward Iterators Required**: Parallel overloads reject single-pass Input/Output iterators at compile time; you need at least Forward Iterators (Random Access / Contiguous gives the best work-stealing splits).
+2. **Exceptions Call `std::terminate()`**: Uncaught exceptions inside parallel/unsequenced policies do not unwind across worker threads—the runtime immediately invokes `std::terminate()`.
+3. **`std::reduce` vs `std::accumulate`**: `std::accumulate` enforces strict left-to-right folding (`O(N)` sequential dependency) and has **no** execution policy overloads. `std::reduce` and `std::transform_reduce` require associative + commutative operators so threads and SIMD lanes can fold partial chunks in any order.
+4. **Linux / GCC Backend (`-ltbb`)**: On Linux, GCC's `libstdc++` delegates parallel execution policies to **Intel oneTBB**. You must link `-ltbb` (`g++ -std=c++20 -O3 main.cpp -ltbb`), otherwise linking fails with undefined references to `tbb::detail`. On MSVC, the runtime uses the built-in Windows Thread Pool with no extra link flags.
+
+---
+
+## Complete Buildable C++20 Example
+
+The program below puts everything together: custom comparator strict weak ordering, `std::sort`, `std::nth_element` for `O(N)` tail-latency extraction, `std::partition` + `std::lower_bound`, and a lock-free `std::transform_reduce` + `std::transform` using `std::execution::par_unseq` over pre-allocated contiguous buffers.
+
+```cpp
+// Build on Linux (GCC + oneTBB):
+//   g++ -std=c++20 -O3 -Wall -Wextra -pedantic algorithms_demo.cpp -ltbb -o algorithms_demo
+// Build on Windows (MSVC):
+//   cl /std:c++20 /O2 /EHsc algorithms_demo.cpp
+
+#include <algorithm>
+#include <cstdint>
+#include <execution>
+#include <iostream>
+#include <numeric>
+#include <vector>
+
+struct PacketSample {
+    uint64_t timestampNs;
+    uint32_t latencyUs;
+    uint16_t statusCode;
+};
+
+// Strict weak ordering: irreflexive, asymmetric, transitive.
+// Never use <= here; <= violates irreflexivity and triggers UB.
+bool byLatencyAsc(const PacketSample &lhs, const PacketSample &rhs) noexcept {
+    return lhs.latencyUs < rhs.latencyUs;
+}
+
+int main() {
+    std::vector<PacketSample> samples = {
+        {1001, 420, 200}, {1002, 85, 200},  {1003, 1900, 503},
+        {1004, 110, 200}, {1005, 95, 200},  {1006, 2400, 500},
+        {1007, 130, 200}, {1008, 72, 200},  {1009, 310, 200},
+        {1010, 155, 200},
+    };
+
+    // 1. O(N) Hoare two-pointer partition: isolate healthy HTTP 200 packets
+    //    without allocating extra memory.
+    auto failedBegin = std::partition(
+        samples.begin(), samples.end(),
+        [](const PacketSample &pkt) noexcept { return pkt.statusCode == 200; });
+
+    std::size_t healthyCount = static_cast<std::size_t>(failedBegin - samples.begin());
+    std::cout << "Healthy packets: " << healthyCount << '\n';
+
+    // 2. O(N) Introselect (std::nth_element): compute p90 latency of healthy
+    //    packets without paying O(N log N) to sort the entire slice.
+    std::vector<uint32_t> healthyLatencies(healthyCount); // Pre-allocated!
+    std::transform(std::execution::par_unseq,
+                   samples.begin(), failedBegin,
+                   healthyLatencies.begin(),
+                   [](const PacketSample &pkt) noexcept { return pkt.latencyUs; });
+
+    // Compute p90 on a copy or before sorting if you want pure O(N) selection
+    std::size_t p90Index = (healthyCount * 90) / 100;
+    if (p90Index >= healthyCount) {
+        p90Index = healthyCount - 1;
+    }
+
+    std::nth_element(healthyLatencies.begin(),
+                     healthyLatencies.begin() + static_cast<std::ptrdiff_t>(p90Index),
+                     healthyLatencies.end());
+    std::cout << "p90 healthy latency (O(N) selection): "
+              << healthyLatencies[p90Index] << " us\n";
+
+    // 3. Introsort (O(N log N)) + Binary Search (lower_bound)
+    std::sort(std::execution::par_unseq, samples.begin(), failedBegin, byLatencyAsc);
+
+    PacketSample thresholdKey{0, 120, 200};
+    auto firstSlow = std::lower_bound(samples.begin(), failedBegin, thresholdKey, byLatencyAsc);
+    std::cout << "Healthy packets >= 120 us: "
+              << (failedBegin - firstSlow) << '\n';
+
+    // 4. Parallel SIMD-friendly transform_reduce: zero locks, zero allocations
+    uint64_t totalHealthyLatencyUs = std::transform_reduce(
+        std::execution::par_unseq,
+        samples.begin(), failedBegin,
+        uint64_t{0},
+        std::plus<uint64_t>{},
+        [](const PacketSample &pkt) noexcept {
+            return static_cast<uint64_t>(pkt.latencyUs);
+        });
+
+    std::cout << "Total healthy latency: " << totalHealthyLatencyUs << " us\n";
+    return 0;
+}
+```
+
+<Aside type="tip" title="Fallback When TBB Is Absent">
+  If you are compiling on a minimal Linux container without `libtbb-dev`
+  installed, replacing `std::execution::par_unseq` with `std::execution::seq`
+  (or omitting the policy argument) still compiles and runs identically—without
+  spawning worker threads or linking external backends.
+</Aside>

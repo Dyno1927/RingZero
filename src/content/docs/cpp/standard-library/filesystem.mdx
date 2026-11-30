@@ -1,0 +1,506 @@
+---
+title: "<filesystem> & System Paths"
+description: "Zero-allocation path operations, directory iteration, symlink resolution, permission bitmasks, and non-throwing systems APIs."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Before C++17 standardized `<filesystem>` (derived from `boost::filesystem`), writing portable filesystem code in C++ meant wrapping `<dirent.h>`, `stat()`, and `rename()` in `#ifdef _WIN32` macros against `<windows.h>` Win32 wide-character APIs. `<filesystem>` gives us a single type-safe vocabulary (`std::filesystem::path`, `directory_entry`, `file_status`) that lowers directly to POSIX syscalls on Linux/macOS and Win32 `W` APIs on Windows.
+
+Because `<filesystem>` sits right on top of OS system calls, treating it like pure in-memory STL code is a trap. Every `status()` call can hit the kernel VFS, paths allocate differently across OSes, and throwing exceptions inside a tight filesystem loop will tank predictability.
+
+---
+
+## `std::filesystem::path`: Anatomy & Representation
+
+A `std::filesystem::path` is a value type wrapping a single native string buffer (`path::string_type`), whose character type depends on the host ABI:
+
+| Platform                | `path::value_type` | `path::string_type` | `path::preferred_separator` | Native OS Encoding                |
+| :---------------------- | :----------------- | :------------------ | :-------------------------- | :-------------------------------- |
+| **Linux / BSD / macOS** | `char`             | `std::string`       | `'/'`                       | Byte string (UTF-8 by convention) |
+| **Windows (Win32)**     | `wchar_t`          | `std::wstring`      | `'\\'`                      | UTF-16LE (`W` APIs)               |
+
+### Generic Format vs. Native Format
+
+`<filesystem>` distinguishes between two lexical representations:
+
+- **Native format**: Uses the OS separator (`\` on Windows, `/` on POSIX). `p.native()` returns `const string_type&` with **zero allocation** and **zero conversion**. `p.c_str()` returns `const value_type*` directly for syscalls like `open(2)` or `CreateFileW`.
+- **Generic format**: Always uses `/` as the directory separator. Calling `p.generic_string()` normalizes separators into a fresh `std::string` (allocating if the path exceeds Small String Optimization).
+
+<Aside type="tip">
+  When passing paths down to POSIX C APIs (`open`, `stat`, `access`), pass
+  `p.c_str()` or wrap `p.native()` in a `std::string_view` (`std::string_view sv
+  {p.native()};` on POSIX). Calling `p.string()` returns a **copy** by value,
+  which triggers a heap allocation on long paths.
+</Aside>
+
+### Encoding, `u8path`, and C++20 `char8_t`
+
+On POSIX, the kernel treats paths as opaque null-terminated byte sequences (except `/` and `\0`), though modern userland treats them as UTF-8. On Windows, the NT kernel and Win32 `W` APIs expect UTF-16. Passing a narrow `const char*` to `fs::path` on Windows triggers an ANSI code-page conversion (`CP_ACP`), which silently mangles non-ASCII Unicode characters.
+
+- **C++17**: Introduced `std::filesystem::u8path(src)` to construct a `path` from a UTF-8 `char` sequence and widen it to UTF-16 on Windows while keeping it raw UTF-8 on POSIX.
+- **C++20**: Introduced `char8_t` and **deprecated `std::filesystem::u8path`**. In C++20, `u8"..."` string literals have type `const char8_t[]`, and `fs::path` constructs directly from `std::u8string` or `std::u8string_view`, handling UTF-8-to-native transcoding automatically.
+
+```cpp
+#include <filesystem>
+#include <string_view>
+
+namespace fs = std::filesystem;
+
+void inspectPathViews(const fs::path &p) {
+    // Zero-allocation read-only view of the underlying native buffer.
+    // On POSIX: std::string_view (const char*). On Windows: std::wstring_view (const wchar_t*).
+    std::basic_string_view<fs::path::value_type> nativeView = p.native();
+    (void)nativeView;
+
+    // C++20: Construct from UTF-8 cleanly without deprecated u8path().
+    fs::path utf8Target(u8"/var/log/ring0_µkernel.log");
+    (void)utf8Target;
+}
+```
+
+### Path Decomposition
+
+`std::filesystem::path` parses paths **purely lexically** — decomposition methods never touch the filesystem or issue syscalls.
+
+```text
+POSIX path:   "/var/log/ring0/kernel.tar.gz"
+               ├─ root_name()      ""
+               ├─ root_directory() "/"
+               ├─ root_path()      "/"
+               ├─ relative_path()  "var/log/ring0/kernel.tar.gz"
+               ├─ parent_path()    "/var/log/ring0"
+               └─ filename()       "kernel.tar.gz"
+                                    ├─ stem()      "kernel.tar"
+                                    └─ extension() ".gz"
+
+Windows path: "C:\Users\dyno\build\app.exe"
+               ├─ root_name()      "C:"
+               ├─ root_directory() "\\"
+               ├─ root_path()      "C:\\"
+               ├─ relative_path()  "Users\\dyno\\build\\app.exe"
+               ├─ parent_path()    "C:\\Users\\dyno\\build"
+               └─ filename()       "app.exe"
+                                    ├─ stem()      "app"
+                                    └─ extension() ".exe"
+```
+
+Watch out for two common lexical surprises:
+
+1. **Compound extensions**: `extension()` only returns the final dot-suffix (`.gz` for `kernel.tar.gz`), and `stem()` returns everything before that final dot (`kernel.tar`).
+2. **Leading-dot dotfiles**: For `.bashrc` or `.gitignore`, `stem()` is `".bashrc"` and `extension()` is empty `""`. A leading dot at index `0` is treated as part of the filename, not an extension separator.
+3. **Trailing slashes**: For `fs::path("/var/log/")`, `filename()` returns `""` (empty) and `parent_path()` returns `"/var/log"`, not `"/var"`. Call `lexically_normal()` or strip trailing separators before decomposing directories.
+
+### Appending (`/=`) vs. Concatenation (`+=`)
+
+Mixing up `/=` and `+=` is a classic source of subtle path bugs:
+
+- **`operator/=` (`append`)**: Treats the right-hand side as a **new path component** and inserts `preferred_separator` if needed. **Trap**: If the RHS has a root directory or root name (e.g., `p /= "/etc"`), `/=` **discards the LHS** and replaces `p` with `"/etc"`.
+- **`operator+=` (`concat`)**: Performs raw string concatenation with **no separator insertion**. Use this for appending suffixes or extensions to an existing filename.
+
+```cpp
+fs::path base = "/var/log";
+
+fs::path logDir = base / "ring0";          // "/var/log/ring0"
+fs::path rotated = logDir / "app";         // "/var/log/ring0/app"
+rotated += ".1.bak";                       // "/var/log/ring0/app.1.bak" (concat, no '/')
+
+// Trap: RHS starts with '/' so it replaces the entire LHS!
+fs::path trap = base / "/etc/passwd";      // "/etc/passwd"
+```
+
+---
+
+## Systems Exception Safety & Non-Throwing Overloads
+
+Every `<filesystem>` function that queries or mutates the OS comes in **two overloads**:
+
+1. **Throwing overload**: Throws `std::filesystem::filesystem_error` on any OS failure.
+2. **Non-throwing overload**: Takes `std::error_code &ec` as its last parameter and sets `ec` on failure (clearing `ec` on success).
+
+In kernel-adjacent tooling, daemons, and high-throughput loops, I avoid the throwing overloads entirely:
+
+- **Unwinding overhead & binary bloat**: Throwing `filesystem_error` requires unwind tables (`.eh_frame`) and constructs an exception carrying up to two `fs::path` copies plus a formatted `what()` string on the heap.
+- **Expected failures are not exceptional**: A missing config file (`ENOENT`), a permission-denied directory (`EACCES`), or a race where a temporary file disappears mid-scan are normal runtime conditions, not exceptional states.
+- **`-fno-exceptions` compatibility**: Many systems codebases compile with exceptions disabled. Using the `std::error_code` overloads keeps your code portable across both worlds.
+
+<Aside type="caution">
+Watch the return values of `std::error_code` overloads! For example, `fs::file_size(p, ec)` returns `static_cast<std::uintmax_t>(-1)` on error, and `fs::exists(p, ec)` returns `false` on error — meaning `exists()` returning `false` could mean "file does not exist" **or** "permission denied on parent directory (`EACCES`)". Always check `if (ec)` **before** trusting the return value.
+</Aside>
+
+### Mapping `std::error_code` to Portable POSIX `std::errc`
+
+When an error occurs, `ec` wraps the raw OS error (`errno` on POSIX via `std::generic_category()`, or `GetLastError()` on Windows via `std::system_category()`). Comparing `ec == std::errc::...` triggers `std::error_condition` equivalence matching, so the same check works portably on both Linux and Windows:
+
+```cpp
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <system_error>
+
+namespace fs = std::filesystem;
+
+bool readFileSizeSafe(const fs::path &p, std::uintmax_t &outSize) noexcept {
+    std::error_code ec;
+    std::uintmax_t size = fs::file_size(p, ec);
+
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            // Expected miss: ENOENT (POSIX) or ERROR_FILE_NOT_FOUND (Win32)
+            outSize = 0;
+            return false;
+        }
+        if (ec == std::errc::permission_denied) {
+            std::cerr << "Access denied for " << p << ": " << ec.message() << '\n';
+            return false;
+        }
+        std::cerr << "Stat failed (" << ec.value() << "): " << ec.message() << '\n';
+        return false;
+    }
+
+    outSize = size;
+    return true;
+}
+```
+
+---
+
+## Directory Iteration & Kernel Syscall Caching
+
+### `directory_iterator` vs. `recursive_directory_iterator`
+
+- **`std::filesystem::directory_iterator`**: Single-level traversal. Wraps `opendir(3)` / `readdir(3)` / `closedir(3)` on POSIX (or `FindFirstFileW` / `FindNextFileW` / `FindClose` on Windows). A default-constructed `directory_iterator{}` acts as the end sentinel.
+- **`std::filesystem::recursive_directory_iterator`**: Depth-first traversal holding an internal stack of open directory handles. Exposes `.depth()`, `.pop(ec)` (bail out of the current subtree early), and `.disable_recursion_pending()` (skip descending into the current directory entry).
+
+### Manual Non-Throwing Loop Pattern
+
+Passing `ec` to the `recursive_directory_iterator` constructor only catches errors opening the **root** directory. If a subdirectory fails mid-traversal and you use a range-based `for (auto &entry : it)`, incrementing `++it` uses the **throwing** `operator++()`! For fully exception-free traversal, drive the loop manually with `it.increment(ec)`:
+
+```cpp
+void walkTreeSafe(const fs::path &root) {
+    constexpr auto opts = fs::directory_options::skip_permission_denied;
+    std::error_code ec;
+
+    fs::recursive_directory_iterator it(root, opts, ec);
+    if (ec) {
+        std::cerr << "Cannot open root " << root << ": " << ec.message() << '\n';
+        return;
+    }
+
+    for (fs::recursive_directory_iterator end; it != end; it.increment(ec)) {
+        if (ec) {
+            std::cerr << "Traversal error: " << ec.message() << '\n';
+            ec.clear();
+            continue;
+        }
+
+        // Prune build artifacts or VCS metadata without descending
+        const fs::path &name = it->path().filename();
+        if (name == ".git" || name == "build") {
+            it.disable_recursion_pending();
+            continue;
+        }
+
+        // Guard against pathological nesting
+        if (it.depth() > 32) {
+            it.pop(ec);
+            if (ec) break;
+            continue;
+        }
+    }
+}
+```
+
+### Symlink Loops, `follow_directory_symlink`, and `skip_permission_denied`
+
+By default, `recursive_directory_iterator` does **not** follow directory symlinks (`directory_options::none`). Enabling `directory_options::follow_directory_symlink` tells the iterator to descend into symlinked directories, which opens the door to cyclic graphs:
+
+```text
+/srv/data/
+ ├── logs/
+ │    └── current -> /srv/data/   <-- Symlink pointing to ancestor!
+ └── app.bin
+
+With directory_options::follow_directory_symlink:
+  /srv/data/ -> logs/ -> current/ -> logs/ -> current/ -> ... (Infinite cycle / ELOOP / FD exhaustion)
+```
+
+Unless you track visited `(st_dev, st_ino)` pairs yourself, **keep `follow_directory_symlink` off** in automated scanners and backup tools. Combine it with `directory_options::skip_permission_denied` so unreadable directories (e.g., `/proc` entries or root-owned folders) are silently skipped instead of aborting the walk.
+
+### Internal `directory_entry` Caching
+
+When iterating a directory, calling `fs::status(entry.path(), ec)` forces a brand-new `stat(2)` syscall for every single entry. Instead, query methods directly on `directory_entry` (`entry.is_regular_file(ec)`, `entry.is_directory(ec)`, `entry.symlink_status(ec)`, `entry.file_size(ec)`):
+
+- **POSIX**: `readdir()` returns `struct dirent` containing `d_type` (`DT_REG`, `DT_DIR`, `DT_LNK`). If the filesystem populates `d_type` (ext4, tmpfs, APFS, modern XFS), `entry.symlink_status(ec)` resolves immediately **with zero extra `lstat()` syscalls**. If `d_type == DT_UNKNOWN` (e.g., FUSE or legacy XFS), `directory_entry` lazily executes `lstat()` once and caches the result.
+- **Windows**: `WIN32_FIND_DATAW` returns file attributes, timestamps, and file size directly inside the directory enumeration packet — `entry.file_size(ec)` and `entry.last_write_time(ec)` require **zero additional syscalls**.
+
+If the underlying file might have changed since the iterator yielded it, call `entry.refresh(ec)` to invalidate and repopulate the cache.
+
+---
+
+## File Status, Permissions & Disk Capacity
+
+### `status()` vs. `symlink_status()`
+
+Understanding how `<filesystem>` resolves symlinks maps directly to the two POSIX stat calls:
+
+| Function                    | POSIX Syscall | Symlink Behavior                              | Use Case                                           |
+| :-------------------------- | :------------ | :-------------------------------------------- | :------------------------------------------------- |
+| `fs::status(p, ec)`         | `stat(2)`     | **Follows** symlink chain to target           | Checking what the target actually is               |
+| `fs::symlink_status(p, ec)` | `lstat(2)`    | **Inspects symlink itself** (does not follow) | Detecting symlinks, broken links, or safe deletion |
+
+<Aside type="caution">
+  Beware of **TOCTOU (Time-of-Check to Time-of-Use)** races! Checking
+  `fs::is_regular_file(p, ec)` followed by `std::ifstream(p)` leaves a window
+  where an attacker can swap `p` with a symlink to `/etc/shadow`. For
+  security-sensitive paths, drop down to POSIX `open(p.c_str(), O_RDONLY |
+  O_NOFOLLOW)` and inspect `fstat(fd, &st)` on the open file descriptor.
+</Aside>
+
+### File Types (`std::filesystem::file_type`)
+
+`status(p, ec).type()` returns one of the standard `file_type` enumerators:
+
+- `file_type::regular` — standard file (`S_ISREG`)
+- `file_type::directory` — directory (`S_ISDIR`)
+- `file_type::symlink` — symbolic link (returned by `symlink_status`; `status` follows the link and returns the target's type, or `file_type::not_found` if dangling)
+- `file_type::block` — block special device, e.g., `/dev/nvme0n1` (`S_ISBLK`)
+- `file_type::character` — character special device, e.g., `/dev/null` (`S_ISCHR`)
+- `file_type::fifo` — named pipe (`S_ISFIFO`)
+- `file_type::socket` — UNIX domain socket (`S_ISSOCK`)
+- `file_type::not_found` — entry does not exist (`ENOENT` / `ENOTDIR`)
+- `file_type::unknown` — entry exists, but its type cannot be determined
+- `file_type::none` — uninitialized status or error occurred
+
+### Permission Bitmasks (`perms` & `perm_options`)
+
+`std::filesystem::perms` is a bitmask enum mapping directly to POSIX mode bits (`0777` + `setuid`/`setgid`/`sticky`):
+
+- **Owner**: `perms::owner_read` (`0400`), `perms::owner_write` (`0200`), `perms::owner_exec` (`0100`), `perms::owner_all` (`0700`)
+- **Group**: `perms::group_read` (`0040`), `perms::group_write` (`0020`), `perms::group_exec` (`0010`), `perms::group_all` (`0070`)
+- **Others**: `perms::others_read` (`0004`), `perms::others_write` (`0002`), `perms::others_exec` (`0001`), `perms::others_all` (`0007`)
+- **Special / Convenience**: `perms::all` (`0777`), `perms::set_uid` (`04000`), `perms::set_gid` (`02000`), `perms::sticky_bit` (`01000`), `perms::mask` (`07777`)
+
+Use `fs::permissions(p, prms, opts, ec)` with `fs::perm_options` to modify bits atomically relative to the current mode:
+
+```cpp
+// Make a script executable for the owner without touching group/other bits
+std::error_code ec;
+fs::permissions(
+    "/tmp/deploy.sh",
+    fs::perms::owner_exec,
+    fs::perm_options::add | fs::perm_options::nofollow,
+    ec
+);
+
+// Check if world-writable
+fs::file_status st = fs::symlink_status("/tmp/deploy.sh", ec);
+if (!ec && (st.permissions() & fs::perms::others_write) != fs::perms::none) {
+    // Warning: world-writable file!
+}
+```
+
+### Inspecting Disk Capacity with `std::filesystem::space`
+
+`fs::space(p, ec)` wraps `statvfs(3)` on POSIX (or `GetDiskFreeSpaceExW` on Windows) and returns a `fs::space_info` struct in **bytes**:
+
+- `capacity`: Total size of the filesystem volume.
+- `free`: Total free bytes on the filesystem (including blocks reserved for `root`).
+- `available`: Free bytes actually available to a **non-privileged process** (on ext4, typically 5% less than `free` due to root-reserved blocks).
+
+On error, all three fields are set to `static_cast<std::uintmax_t>(-1)` and `ec` is populated.
+
+---
+
+## Atomic Operations & Cross-Filesystem Gotchas
+
+### `std::filesystem::rename` & the `EXDEV` Trap
+
+`fs::rename(old_p, new_p, ec)` maps directly to `rename(2)` on POSIX and `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` on Windows.
+
+- **Same filesystem / mount point**: `rename()` is **atomic**. The kernel swaps the directory entry pointer in the VFS; readers opening `new_p` concurrently either see the complete old file or the complete new file, never a half-written buffer.
+- **Across mount points (e.g., `/tmp` on `tmpfs` to `/var/lib` on `ext4`)**: `rename()` **always fails** with `std::errc::cross_device_link` (`EXDEV`). You cannot atomically move an inode across separate filesystem superblocks.
+
+The standard systems workaround for cross-device moves is **stage-and-swap**: copy to a hidden temporary file inside the **destination directory** (guaranteeing the same mount point), flush/sync if durability is required, `fs::rename()` into place, and `fs::remove()` the original.
+
+### Hard Links vs. Symbolic Links
+
+```text
+Directory Entries (dentry)             Inode Table                  Data Blocks
+──────────────────────────             ───────────                  ───────────
+"/app/v1.bin" ───────────────┐
+                             ├───► [ Inode #4091 | nlink = 2 ] ───► [ 0x7F 'E' 'L' 'F' ... ]
+"/app/cur.bin" (hard link) ──┘
+
+"/app/latest" (symlink) ─────────► [ Inode #4092 | type = LNK ] ──► "/app/v1.bin" (path string)
+```
+
+- **Hard links (`fs::create_hard_link(target, link, ec)`)**: Creates a new directory entry pointing directly to the **same inode** as `target`, incrementing the inode's reference count (`nlink`). Deleting `target` only decrements `nlink`; the data blocks remain intact until `nlink == 0` and all open file descriptors close. Hard links **cannot span filesystems** (`EXDEV`) and **cannot target directories** (`EPERM`).
+- **Symbolic links (`fs::create_symlink(target, link, ec)`)**: Creates a distinct inode storing `target` as a path string. Symlinks **can span filesystems** and target directories (note: on Windows, directory symlinks require `fs::create_directory_symlink` and may require Developer Mode or `SeCreateSymbolicLinkPrivilege`). If `target` is deleted, the symlink becomes **dangling**.
+
+### Temporary Files & Deletion (`remove` vs. `remove_all`)
+
+`fs::temp_directory_path(ec)` returns the system temp directory (`TMPDIR` on POSIX, `GetTempPathW` on Windows), **not** a unique temporary file. `<filesystem>` intentionally omits a `mkstemp` equivalent because creating a unique path and opening it in two steps introduces a TOCTOU race. When creating temp files in C++20, either:
+
+1. Create a staging file in the **target directory** using a PID + monotonic counter or CSPRNG suffix, or
+2. Drop to POSIX `mkstemp()` / `O_CREAT | O_EXCL` when security against local symlink attacks in `/tmp` matters.
+
+For deletion:
+
+- **`fs::remove(p, ec)`**: Unlinks a single file, symlink, or **empty** directory. Returns `true` if deleted, `false` if `p` did not exist (with `ec` cleared!).
+- **`fs::remove_all(p, ec)`**: Recursively deletes a directory tree and returns the `std::uintmax_t` count of removed entries (`static_cast<std::uintmax_t>(-1)` on error). **Crucially**, `remove_all` **never follows symlinks** — if it encounters a symlink to `/`, it unlinks the symlink itself without touching `/`.
+
+---
+
+## Complete C++20 Example: Non-Throwing Scanner & Atomic Writer
+
+Here is a complete, buildable C++20 program (`g++ -std=c++20 -O2 -Wall -Wextra` or `clang++ -std=c++20`) combining non-throwing directory iteration, cached `directory_entry` queries, `space_info` inspection, and a same-filesystem atomic write-and-rename pattern.
+
+```cpp
+// File: FsScannerAndAtomicWrite.cpp
+// Build: clang++ -std=c++20 -O2 -Wall -Wextra FsScannerAndAtomicWrite.cpp -o fs_tool
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+namespace fs = std::filesystem;
+
+struct ScanStats {
+    std::uintmax_t files = 0;
+    std::uintmax_t dirs = 0;
+    std::uintmax_t symlinks = 0;
+    std::uintmax_t totalBytes = 0;
+    std::uintmax_t errors = 0;
+};
+
+ScanStats scanDirectory(const fs::path &root) noexcept {
+    ScanStats stats;
+    std::error_code ec;
+
+    constexpr auto options = fs::directory_options::skip_permission_denied;
+    fs::recursive_directory_iterator it(root, options, ec);
+    if (ec) {
+        std::cerr << "[error] Failed to open root " << root << ": " << ec.message() << '\n';
+        ++stats.errors;
+        return stats;
+    }
+
+    for (fs::recursive_directory_iterator end; it != end; it.increment(ec)) {
+        if (ec) {
+            ++stats.errors;
+            ec.clear();
+            continue;
+        }
+
+        const fs::directory_entry &entry = *it;
+
+        // Uses cached d_type / WIN32_FIND_DATA where available; avoids extra lstat() syscalls.
+        fs::file_status st = entry.symlink_status(ec);
+        if (ec) {
+            ++stats.errors;
+            ec.clear();
+            continue;
+        }
+
+        switch (st.type()) {
+        case fs::file_type::regular: {
+            ++stats.files;
+            std::uintmax_t sz = entry.file_size(ec);
+            if (!ec) {
+                stats.totalBytes += sz;
+            } else {
+                ec.clear();
+            }
+            break;
+        }
+        case fs::file_type::directory:
+            ++stats.dirs;
+            break;
+        case fs::file_type::symlink:
+            ++stats.symlinks;
+            break;
+        default:
+            break;
+        }
+    }
+
+    return stats;
+}
+
+bool writeFileAtomic(const fs::path &target, std::string_view payload, std::error_code &ec) {
+    ec.clear();
+
+    fs::path parent = target.parent_path();
+    if (!parent.empty()) {
+        fs::create_directories(parent, ec);
+        if (ec) return false;
+    }
+
+    // Stage in the SAME directory as target to guarantee same-mount rename() (avoid EXDEV).
+    fs::path tempPath = target;
+    tempPath += ".tmp";
+
+    {
+        std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            ec = std::make_error_code(std::errc::io_error);
+            return false;
+        }
+        out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        out.flush();
+        if (!out) {
+            ec = std::make_error_code(std::errc::io_error);
+            std::error_code cleanupEc;
+            fs::remove(tempPath, cleanupEc);
+            return false;
+        }
+    }
+
+    fs::rename(tempPath, target, ec);
+    if (ec) {
+        std::error_code cleanupEc;
+        fs::remove(tempPath, cleanupEc);
+        return false;
+    }
+
+    return true;
+}
+
+int main(int argc, char **argv) {
+    fs::path root = (argc > 1) ? fs::path(argv[1]) : fs::current_path();
+
+    std::error_code ec;
+    fs::space_info space = fs::space(root, ec);
+    if (!ec) {
+        std::cout << "Volume capacity:  " << (space.capacity / (1024 * 1024)) << " MiB\n"
+                  << "Volume available: " << (space.available / (1024 * 1024)) << " MiB\n";
+    }
+
+    ScanStats stats = scanDirectory(root);
+    std::cout << "Scanned: " << root << '\n'
+              << "  Files:    " << stats.files << " (" << stats.totalBytes << " bytes)\n"
+              << "  Dirs:     " << stats.dirs << '\n'
+              << "  Symlinks: " << stats.symlinks << '\n'
+              << "  Errors:   " << stats.errors << '\n';
+
+    fs::path reportPath = fs::temp_directory_path(ec) / "ring0_scan_report.txt";
+    if (!ec) {
+        std::string report = "files=" + std::to_string(stats.files) +
+                             " bytes=" + std::to_string(stats.totalBytes) + "\n";
+        if (writeFileAtomic(reportPath, report, ec)) {
+            std::cout << "Wrote atomic report: " << reportPath << '\n';
+            fs::remove(reportPath, ec);
+        } else {
+            std::cerr << "Atomic write failed: " << ec.message() << '\n';
+            return 1;
+        }
+    }
+
+    return 0;
+}
+```
