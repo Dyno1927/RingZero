@@ -197,6 +197,22 @@ export default defineConfig({
                   label: "<filesystem> & System Paths",
                   slug: "cpp/standard-library/filesystem",
                 },
+                {
+                  label: "<memory> & Allocator Internals",
+                  slug: "cpp/standard-library/memory",
+                },
+                {
+                  label: "<string> & <charconv>",
+                  slug: "cpp/standard-library/strings-and-charconv",
+                },
+                {
+                  label: "<type_traits>, <concepts> & <bit>",
+                  slug: "cpp/standard-library/type-traits-and-concepts",
+                },
+                {
+                  label: "<ranges> & Lazy Views",
+                  slug: "cpp/standard-library/ranges",
+                },
               ],
             },
             {

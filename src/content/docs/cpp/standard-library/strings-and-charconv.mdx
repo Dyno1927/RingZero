@@ -1,0 +1,219 @@
+---
+title: "<string> & <charconv>"
+description: "Small String Optimization (SSO) memory layout, std::string_view pitfalls, and zero-allocation numeric formatting/parsing with std::charconv."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+`std::string` avoids heap allocation for short strings via Small String Optimization (SSO), while `<charconv>` (`std::to_chars`, `std::from_chars`) performs locale-independent, non-throwing, zero-allocation numeric formatting and parsing directly on caller-owned `char` buffers.
+
+---
+
+## `std::string` Small String Optimization (SSO)
+
+SSO layout, object size, and inline capacity are **implementation-defined**; the C++ standard does not mandate a specific representation. On 64-bit LP64 targets, the two major Unix standard libraries make opposite size-vs-branching trade-offs.
+
+### `libstdc++` (GCC): 32 Bytes, 15-Char Inline
+
+GCC's `__cxx11::basic_string<char>` stores a pointer `_M_p` that always points directly to the active character buffer—either its own inline `_M_local_buf` or a heap allocation:
+
+```text
+libstdc++ std::string (32 bytes, 64-bit):
+┌──────────────────────┬──────────────────────┬───────────────────────────┐
+│ char* _M_p (8 B)     │ size_t _M_len (8 B)  │ union (16 B):             │
+│  ├─► inline buf      │                      │  char _M_local_buf[16]    │
+│  └─► or heap ptr     │                      │  OR size_t _M_capacity    │
+└──────────────────────┴──────────────────────┴───────────────────────────┘
+  Inline capacity: 15 chars + '\0'
+```
+
+- `data()` and `size()` are branchless because `_M_p` and `_M_string_length` are always valid.
+- Moving a short string must copy `_M_local_buf` and repoint `_M_p` to the destination's `_M_local_buf`. Any `std::string_view`, pointer, or iterator referencing the inline buffer is invalidated on move.
+
+### `libc++` (LLVM): 24 Bytes, 22-Char Inline
+
+LLVM's `libc++` packs a tagged union into 24 bytes (on 64-bit little-endian targets), using the least significant bit (LSB) of the first byte as the mode flag:
+
+```text
+libc++ std::string (24 bytes, 64-bit little-endian):
+Short mode (LSB == 0):
+┌──────────────────┬──────────────────────────────────────────────────────┐
+│ __size_ << 1     │ char __data_[23]                                     │
+│ (1 B)            │ (22 chars inline + '\0')                             │
+└──────────────────┴──────────────────────────────────────────────────────┘
+
+Long mode (LSB == 1):
+┌──────────────────────┬──────────────────────┬───────────────────────────┐
+│ __cap_ | 1 (8 B)     │ size_t __size_ (8 B) │ char* __data_ (8 B)       │
+└──────────────────────┴──────────────────────┴───────────────────────────┘
+```
+
+- Saves 8 bytes per `std::string` and fits 7 more characters inline, at the cost of a bit-mask branch in `data()` and `size()`.
+- Because short mode contains no self-referential pointer, moving a short `libc++` string is a flat 24-byte copy (existing pointers and views into the moved-from object still become invalid).
+
+| Implementation (64-bit) | `sizeof(std::string)` | Max Inline Chars | `data()` / `size()` Branch | Self-Referential Pointer |
+| :---------------------- | :-------------------- | :--------------- | :------------------------- | :----------------------- |
+| `libstdc++` (GCC)       | 32 bytes              | 15               | No                         | Yes (`_M_p`)             |
+| `libc++` (LLVM)         | 24 bytes              | 22               | Yes (tag bit check)        | No                       |
+
+---
+
+## `std::string_view` Pitfalls
+
+`std::string_view` is a non-owning `(const char* data, std::size_t size)` pair. Misusing it triggers **Undefined Behavior (UB)**:
+
+- **Not guaranteed null-terminated**: Operations like `substr()` or `remove_suffix()` produce views without a trailing `'\0'`. Passing `sv.data()` to C APIs expecting a null-terminated string (`std::printf("%s", ...)`, `std::strlen`, `std::fopen`) reads past the slice (**UB**).
+- **Dangling lifetimes**: A `std::string_view` never extends the lifetime of a `std::string` temporary across a full-expression, nor does it survive container reallocation or short-string moves.
+
+```cpp
+#include <cstdio>
+#include <string>
+#include <string_view>
+
+std::string buildToken();
+
+void pitfalls() {
+    // UB: temporary std::string is destroyed at the semicolon; sv dangles.
+    std::string_view sv = buildToken().substr(0, 4);
+
+    std::string s = "hello, world";
+    std::string_view slice = std::string_view(s).substr(0, 5); // "hello", no '\0' at index 5
+
+    // UB: %s reads until '\0', ignoring slice.size().
+    // std::printf("%s\n", slice.data());
+
+    // Safe: pass explicit precision to printf.
+    std::printf("%.*s\n", static_cast<int>(slice.size()), slice.data());
+}
+```
+
+<Aside type="caution" title="SSO Move Invalidation">
+  Even if a `std::string` fits inside the SSO buffer, moving or swapping it
+  invalidates every `std::string_view`, pointer, and iterator referencing its
+  characters.
+</Aside>
+
+---
+
+## Zero-Allocation Conversions (`<charconv>`)
+
+`<charconv>` provides low-level `std::to_chars` and `std::from_chars` operating on half-open `[first, last)` byte ranges.
+
+| Feature           | `<charconv>` (`to_chars` / `from_chars`) | `snprintf` / `strtod`        | `std::to_string` / `std::stoi` |
+| :---------------- | :--------------------------------------- | :--------------------------- | :----------------------------- |
+| Heap allocation   | Never                                    | Never (buffer provided)      | Often (`std::string` output)   |
+| Locale dependency | None (`"C"` rules always)                | Consults global `LC_NUMERIC` | Consults global `LC_NUMERIC`   |
+| Error reporting   | `std::errc` value                        | `errno` / negative return    | Throws exceptions              |
+| Float round-trip  | Exact shortest representation by default | Requires manual precision    | Fixed precision / lossy        |
+| Null termination  | **Not** written by `to_chars`            | Written by `snprintf`        | Guaranteed by `std::string`    |
+
+### Core Signatures & Rules
+
+```cpp
+// Integral formatting (base in [2, 36]; bool overload is deleted)
+std::to_chars_result to_chars(char* first, char* last, /* integral */ value, int base = 10);
+
+// Floating-point formatting
+std::to_chars_result to_chars(char* first, char* last, /* floating */ value);
+std::to_chars_result to_chars(char* first, char* last, /* floating */ value, std::chars_format fmt);
+std::to_chars_result to_chars(char* first, char* last, /* floating */ value, std::chars_format fmt, int precision);
+
+// Integral and floating-point parsing
+std::from_chars_result from_chars(const char* first, const char* last, /* integral */& value, int base = 10);
+std::from_chars_result from_chars(const char* first, const char* last, /* floating */& value,
+                                  std::chars_format fmt = std::chars_format::general);
+```
+
+- **Strict syntax**: `from_chars` does **not** skip leading whitespace, does **not** accept a leading `'+'`, and does **not** strip `"0x"` prefixes (in base 16 or `std::chars_format::hex`, `"0x10"` stops at `'x'` and parses `0`).
+- **No null terminator**: `to_chars` writes only the formatted digits into `[first, res.ptr)`.
+
+---
+
+## Error Handling with `std::errc`
+
+Both functions return a lightweight struct containing a pointer and a `std::errc` code from `<system_error>`:
+
+```cpp
+struct to_chars_result {
+    char* ptr;
+    std::errc ec;
+};
+
+struct from_chars_result {
+    const char* ptr;
+    std::errc ec;
+};
+```
+
+In C++20, check success with `ec == std::errc{}` (`explicit operator bool()` on result types was not standardized until C++26).
+
+| Function     | `ec` Value                       | `ptr` Position                   | Target `value` / Buffer State         |
+| :----------- | :------------------------------- | :------------------------------- | :------------------------------------ |
+| `to_chars`   | `std::errc{}`                    | One past last written character  | `[first, ptr)` holds formatted output |
+| `to_chars`   | `std::errc::value_too_large`     | Equals `last`                    | Buffer contents are unspecified       |
+| `from_chars` | `std::errc{}`                    | First unconsumed character       | Holds parsed value                    |
+| `from_chars` | `std::errc::invalid_argument`    | Equals `first`                   | **Unmodified**                        |
+| `from_chars` | `std::errc::result_out_of_range` | First char after matched pattern | **Unmodified**                        |
+
+<Aside type="note" title="Full-Buffer Validation">
+  `from_chars` succeeds on partial prefixes (`"42abc"` yields `42` with `ptr`
+  pointing to `'a'`). To reject trailing garbage, require `res.ec == std::errc{}{" "}
+  && res.ptr == last`.
+</Aside>
+
+---
+
+## Buildable C++20 Example
+
+```cpp
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <cstdio>
+#include <string_view>
+#include <system_error>
+
+int main() {
+    // 1. Format integer (hex) and float (fixed) into a stack buffer
+    std::array<char, 64> buf{};
+
+    auto [iPtr, iEc] = std::to_chars(buf.data(), buf.data() + buf.size(), 42, 16);
+    if (iEc != std::errc{}) return 1;
+    std::string_view hexView(buf.data(), static_cast<std::size_t>(iPtr - buf.data()));
+    std::printf("hex: %.*s\n", static_cast<int>(hexView.size()), hexView.data());
+
+    auto [fPtr, fEc] = std::to_chars(
+        buf.data(), buf.data() + buf.size(), 3.1415926535, std::chars_format::fixed, 4);
+    if (fEc != std::errc{}) return 1;
+    std::string_view floatView(buf.data(), static_cast<std::size_t>(fPtr - buf.data()));
+    std::printf("fixed: %.*s\n", static_cast<int>(floatView.size()), floatView.data());
+
+    // 2. Parse integer and float with full-match validation
+    std::string_view intInput = "1024";
+    int parsedInt = 0;
+    auto [pIntPtr, pIntEc] = std::from_chars(
+        intInput.data(), intInput.data() + intInput.size(), parsedInt);
+    if (pIntEc == std::errc{} && pIntPtr == intInput.data() + intInput.size()) {
+        std::printf("parsedInt: %d\n", parsedInt);
+    }
+
+    // 3. Overflow leaves target variable unmodified
+    std::string_view badInput = "999999999999999999999";
+    int untouched = -1;
+    auto [badPtr, badEc] = std::from_chars(
+        badInput.data(), badInput.data() + badInput.size(), untouched);
+    if (badEc == std::errc::result_out_of_range) {
+        std::printf("overflow; untouched=%d\n", untouched);
+    }
+
+    std::string_view dblInput = "2.71828";
+    double parsedDbl = 0.0;
+    auto [pDblPtr, pDblEc] = std::from_chars(
+        dblInput.data(), dblInput.data() + dblInput.size(), parsedDbl);
+    if (pDblEc == std::errc{} && pDblPtr == dblInput.data() + dblInput.size()) {
+        std::printf("parsedDbl: %.5f\n", parsedDbl);
+    }
+
+    return 0;
+}
+```

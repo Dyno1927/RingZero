@@ -1,0 +1,207 @@
+---
+title: "<ranges> & Lazy Views"
+description: "Zero-allocation composable pipelines, sentinel iterators, dangling protection, and C++20 range adaptors."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+C++20 `<ranges>` replaces `[first, last)` iterator pairs with composable **ranges** and **lazy views**. Instead of allocating temporary containers between steps or forcing `begin` and `end` to share a type, pipelines compose at compile time and pull elements on demand inside a single fused loop.
+
+---
+
+## Ranges Architecture
+
+### `std::ranges::range` & View Concepts
+
+A type `R` models `std::ranges::range` if `std::ranges::begin(r)` and `std::ranges::end(r)` are valid expressions:
+
+```cpp
+template <class T>
+concept range = requires(T& t) {
+    std::ranges::begin(t);
+    std::ranges::end(t);
+};
+```
+
+On top of `range`, C++20 defines two ownership and lifetime refinements:
+
+| Concept                       | Meaning                                                     | Examples                                                                     |
+| :---------------------------- | :---------------------------------------------------------- | :--------------------------------------------------------------------------- |
+| `std::ranges::view`           | `range` + `movable` + `O(1)` copy/move/destroy (non-owning) | `std::views::filter`, `std::span`, `std::string_view`                        |
+| `std::ranges::borrowed_range` | Iterators remain valid after an rvalue of `R` is destroyed  | `std::span`, `std::string_view`, `std::ranges::subrange`, `std::views::iota` |
+
+### Sentinel Iterators
+
+In pre-C++20 `<algorithm>`, `first` and `last` had to be the exact same type. Stopping at a condition—like `'\0'` in a C-string or `EOF` in a stream—forced either an upfront `O(N)` `strlen` scan or a heavy dummy end iterator with extra runtime branches.
+
+In C++20, `std::ranges::end(r)` returns a **sentinel** (`std::ranges::sentinel_t<R>`) that only needs to satisfy `std::sentinel_for<S, I>`: the sentinel must be `semiregular` and equality-comparable (`it == sen`, `it != sen`) with the iterator `I`.
+
+```cpp
+#include <cstddef>
+#include <ranges>
+
+struct NullSentinel {
+    friend constexpr bool operator==(const char* ptr, NullSentinel) noexcept {
+        return *ptr == '\0';
+    }
+};
+
+constexpr std::size_t countChars(const char* str) {
+    // Subrange pairs const char* with NullSentinel — zero strlen() pre-scan.
+    auto view = std::ranges::subrange(str, NullSentinel{});
+    std::size_t n = 0;
+    for ([[maybe_unused]] char ch : view) {
+        ++n;
+    }
+    return n;
+}
+```
+
+C++20 also provides `std::default_sentinel_t` (`std::default_sentinel`) as a shared empty tag type for unbounded or self-terminating views such as `std::views::iota(0)` and `std::views::istream`.
+
+### `std::ranges::dangling`
+
+Passing a temporary (rvalue) container to an old `<algorithm>` call and dereferencing the returned iterator is silent **Undefined Behavior (UB)**—a use-after-free on destroyed storage:
+
+```cpp
+// Pre-C++20 UB: temporary vector dies at the semicolon.
+auto it = std::find(makeVec().begin(), makeVec().end(), 42);
+int x = *it; // UB: dangling iterator
+```
+
+C++20 range algorithms that return an iterator into their input use `std::ranges::borrowed_iterator_t<R>`:
+
+- If `R` is an lvalue or models `std::ranges::borrowed_range`, the algorithm returns `std::ranges::iterator_t<R>`.
+- Otherwise (an rvalue owning container like `std::vector` or `std::string`), it returns the empty tag type `std::ranges::dangling`.
+
+```cpp
+auto it = std::ranges::find(makeVec(), 42); // type is std::ranges::dangling
+// int x = *it; // Compile-time error: no operator* on std::ranges::dangling
+```
+
+<Aside type="caution" title="Borrowed Range Does Not Track Backing Buffers">
+  `std::string_view` and `std::span` satisfy `borrowed_range` because they do
+  not own memory. Calling `std::ranges::find(std::string_view(makeString()),
+  'a')` returns a real iterator, not `std::ranges::dangling`, even though the
+  underlying temporary `std::string` is already destroyed. Dereferencing that
+  iterator is still **UB**.
+</Aside>
+
+---
+
+## Lazy Evaluation & Range Adaptors
+
+Piping a range through `std::views::*` (`|` operator) builds a lightweight wrapper type (`ref_view` for lvalue containers, or `owning_view` for rvalues under C++20 DR P2415R2) with **zero intermediate heap allocations**. Work runs **on pull** when the consumer increments (`++it`) and dereferences (`*it`) the outer iterator.
+
+| Adaptor                     | Lazy Mechanics                           | Preserved Capabilities                                                                       | Pitfalls / Notes                                                          |
+| :-------------------------- | :--------------------------------------- | :------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------ |
+| `std::views::filter(pred)`  | Advances until `pred(*it)` is true       | At most `bidirectional_range`; loses `sized_range` & `random_access`                         | Caches `begin()` for amortized `O(1)` `begin()`; **not** `const`-iterable |
+| `std::views::transform(fn)` | Evaluates `fn(*it)` on every `*it`       | Preserves `random_access` & `sized_range`; loses `contiguous_range`                          | Re-evaluates `fn` if `*it` is read multiple times                         |
+| `std::views::take(n)`       | Stops after `n` increments or base `end` | Preserves `random_access` & `sized_range` when base has them                                 | `size()` is `min(base.size(), n)`                                         |
+| `std::views::split(pat)`    | Yields lazy subranges delimited by `pat` | `forward_range` for forward inputs (C++20 DR P2210R2; `lazy_split` for older/input behavior) | Avoids allocating `std::vector<std::string>`                              |
+
+### View Pitfalls & Undefined Behavior
+
+- **Predicate mutability / side effects**: C++20 requires predicates and transforms passed to views to be _regular_ (equality-preserving, no observable mutation across repeated calls). Mutating captured state inside `filter` or `transform` produces **UB** or skipped elements because algorithms and views may evaluate `pred` or `fn` multiple times per element.
+- **Container mutation under a cached `filter_view`**: Because `filter_view` caches the iterator returned by `begin()`, mutating or reallocating the underlying container invalidates the cache—subsequent reads are **UB**.
+- **Dangling lambda captures**: Returning a view pipeline from a function while capturing local variables by reference (`[&]`) inside `filter` or `transform` triggers **UB** as soon as the caller iterates the view.
+
+---
+
+## Cache & Performance Considerations
+
+### When Lazy Views Inline Cleanly
+
+With optimization enabled (`-O2` / `-O3`), a single-pass pipeline (`filter` → `transform` → `take`) collapses into one loop over the source buffer:
+
+- **Register residency**: Intermediate transformed values stay in CPU registers instead of round-tripping through L1/L2 cache or triggering heap allocations.
+- **Early exit**: Pairing `std::views::take(k)` or `std::ranges::find_if` with a lazy pipeline halts immediately once `k` items or a match is found, skipping the remaining elements.
+
+### When Materializing Into `std::vector` Is Faster
+
+Lazy views are not universally faster than an explicit contiguous buffer:
+
+1. **Multi-pass or random-access workloads after `filter`**: `views::filter` strips `random_access_range`, `sized_range`, and `contiguous_range`. Running multiple passes re-evaluates the predicate and incurs unpredictable branch mispredictions on every pass. Materializing filtered results into a `std::vector` once restores contiguous memory, branch-free scans, and `O(1)` indexing.
+2. **Expensive `views::transform` read repeatedly**: Because `transform_view` computes `fn(*it)` on every dereference, sorting or comparing transformed keys re-runs `fn` repeatedly. Materializing caches the result contiguously.
+3. **SIMD vectorization barriers**: Data-dependent branches inside `filter` inside a fused loop can block auto-vectorization. A two-step pass (materialize or partition into a contiguous `std::vector`, then process) lets the compiler emit packed SIMD loads/stores.
+
+In C++20 (`std::ranges::to` is C++23), materialize a view with `std::ranges::copy`:
+
+```cpp
+std::vector<std::uint64_t> out;
+std::ranges::copy(pipeline, std::back_inserter(out));
+```
+
+If a legacy C++17 API requires matching iterator types (`first` and `last` of the same type, e.g., `std::accumulate`), adapt the view first with `std::views::common`.
+
+---
+
+## Buildable C++20 Pipeline Example
+
+Zero-allocation `filter` → `transform` → `take` pipeline over packet descriptors, plus zero-allocation `split` and sentinel-terminated C-string traversal:
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <iterator>
+#include <ranges>
+#include <string_view>
+#include <vector>
+
+struct NullSentinel {
+    friend constexpr bool operator==(const char* ptr, NullSentinel) noexcept {
+        return *ptr == '\0';
+    }
+};
+
+struct Packet {
+    std::uint16_t port;
+    std::uint32_t bytes;
+};
+
+int main() {
+    // 1. Sentinel range over a C-string (no O(N) strlen pre-scan)
+    const char* tag = "ring0-nic";
+    for (char ch : std::ranges::subrange(tag, NullSentinel{}) | std::views::take(5)) {
+        std::cout << ch;
+    }
+    std::cout << '\n';
+
+    // 2. Zero-allocation filter -> transform -> take pipeline
+    constexpr std::array<Packet, 5> packets{{
+        {80, 512},
+        {443, 1400},
+        {22, 64},
+        {443, 2048},
+        {443, 4096},
+    }};
+
+    auto tlsBits = packets
+        | std::views::filter([](const Packet& p) { return p.port == 443; })
+        | std::views::transform([](const Packet& p) { return std::uint64_t{p.bytes} * 8; })
+        | std::views::take(2);
+
+    std::uint64_t totalBits = 0;
+    for (std::uint64_t bits : tlsBits) {
+        totalBits += bits;
+    }
+    std::cout << "Total bits (first 2 TLS packets): " << totalBits << '\n';
+
+    // 3. Lazy split without allocating std::vector<std::string>
+    constexpr std::string_view ifaces = "eth0,lo,wlan0";
+    for (auto token : ifaces | std::views::split(',')) {
+        for (char c : token) {
+            std::cout << c;
+        }
+        std::cout << ' ';
+    }
+    std::cout << '\n';
+
+    // 4. Materialize into contiguous storage in C++20 when multi-pass/SIMD is needed
+    std::vector<std::uint64_t> materialized;
+    std::ranges::copy(tlsBits, std::back_inserter(materialized));
+    std::cout << "Materialized count: " << materialized.size() << '\n';
+}
+```

@@ -1,0 +1,194 @@
+---
+title: "<memory> & Allocator Internals"
+description: "Low-level memory primitives, std::pmr polymorphic allocators, placement new, std::construct_at, std::launder, and alignment utilities."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Beyond `std::unique_ptr` and `std::shared_ptr`, `<memory>` (paired with `<new>` and `<memory_resource>`) exposes the allocator model, raw storage lifetime primitives, and alignment intrinsics that standard containers rely on. Understanding this layer is what lets you write custom arenas, avoid heap churn, and manipulate uninitialized byte buffers without tripping Undefined Behavior (UB).
+
+---
+
+## `std::allocator<T>` vs `std::pmr::memory_resource`
+
+Traditional C++ allocators bake the allocation strategy into the container's **type**. C++17's polymorphic memory resources (`<memory_resource>`) decouple them through type erasure.
+
+```text
+Compile-Time Coupling (std::allocator<T>)
+  std::vector<int, MyArena<int>>  !=  std::vector<int, std::allocator<int>>
+
+Type-Erased Runtime Dispatch (std::pmr)
+  std::pmr::vector<int>  ──►  std::pmr::polymorphic_allocator<int>
+                                    │ (non-owning pointer)
+                                    ▼
+                        std::pmr::memory_resource*
+                          ├── monotonic_buffer_resource
+                          ├── unsynchronized_pool_resource
+                          └── synchronized_pool_resource
+```
+
+### `std::allocator<T>`
+
+`std::allocator<T>` is a stateless default allocator wrapping global `::operator new` and `::operator delete` (automatically forwarding `std::align_val_t` overloads when `alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__`).
+
+- **Storage only:** `allocate(n)` returns raw, uninitialized storage for `n` `T` objects; it does not start element lifetimes.
+- **Rebinding:** Containers like `std::list` allocate internal nodes rather than `T` directly by rebinding via `std::allocator_traits<Alloc>::rebind_alloc<Node>`.
+- **C++20 cleanup:** Legacy members (`construct`, `destroy`, `address`, `max_size`) were removed in C++20. Containers interact exclusively through `std::allocator_traits`, which defaults to `std::construct_at` and `std::destroy_at`.
+
+### `std::pmr::memory_resource`
+
+`std::pmr::memory_resource` is an abstract base class with three virtual hooks: `do_allocate(bytes, alignment)`, `do_deallocate(p, bytes, alignment)`, and `do_is_equal(other)`. `std::pmr::polymorphic_allocator<T>` simply wraps a `memory_resource*`, paying one virtual dispatch per buffer request while keeping container types uniform across allocators.
+
+1. **`std::pmr::monotonic_buffer_resource`**:
+   - **Bump-pointer arena:** Advances an internal cursor with alignment padding in `O(1)` time.
+   - **`do_deallocate` is a no-op:** Individual frees do nothing; memory is reclaimed only on `release()` or resource destruction.
+   - **Upstream chaining:** Can wrap a fixed stack/heap buffer and optionally chain to an upstream `memory_resource` on overflow (defaulting to `std::pmr::get_default_resource()`, or `std::pmr::null_memory_resource()` to throw `std::bad_alloc` instead of hitting the heap). Not thread-safe.
+
+2. **`std::pmr::unsynchronized_pool_resource`**:
+   - **Segregated size-class pools:** Serves small/medium allocations from chunked freelists backed by an upstream resource with geometric chunk growth. Requests larger than `pool_options::largest_required_pool_block` pass straight through to upstream.
+   - **True block reuse:** Unlike `monotonic_buffer_resource`, `do_deallocate` returns blocks to the pool's freelist for immediate reuse, while `release()` returns all upstream chunks at once. Not thread-safe (use `std::pmr::synchronized_pool_resource` when sharing across threads).
+
+| Allocator / Resource           | Container Type Impact       | `deallocate` Behavior            | Thread Safety | Best Fit                                         |
+| :----------------------------- | :-------------------------- | :------------------------------- | :------------ | :----------------------------------------------- |
+| `std::allocator<T>`            | Separate type per allocator | Returns to global heap           | Thread-safe   | General-purpose heap allocation                  |
+| `monotonic_buffer_resource`    | Same (`std::pmr::*`)        | No-op (reclaimed on `release()`) | Single-thread | Frame arenas, request scratches, stack buffers   |
+| `unsynchronized_pool_resource` | Same (`std::pmr::*`)        | Recycles block to freelist       | Single-thread | Node-based containers (`map`, `list`) with churn |
+| `synchronized_pool_resource`   | Same (`std::pmr::*`)        | Recycles block under lock        | Thread-safe   | Cross-thread small-object pooling                |
+
+<Aside type="caution" title="PMR Allocator Propagation & Lifetime Order">
+  `std::pmr::polymorphic_allocator` sets
+  `propagate_on_container_copy_assignment`, `move_assignment`, and `swap` to
+  `std::false_type`, and `select_on_container_copy_construction` returns
+  `get_default_resource()`—so copying a `pmr::vector` does not copy its pointer
+  to a local stack arena. Always declare the `memory_resource` **before** any
+  `pmr` containers using it so the containers are destroyed before the resource.
+</Aside>
+
+---
+
+## Object Lifetime & Raw Storage
+
+Obtaining aligned raw bytes (`alignas(T) std::byte buf[sizeof(T)]` or `::operator new`) provides storage, **not** a live `T` object. Reading or writing through `reinterpret_cast<T *>(buf)` before an object's lifetime begins is **Undefined Behavior (UB)**.
+
+### Placement `new`, `std::construct_at`, and `std::destroy_at`
+
+- **Placement `new` (`<new>`):** `::new (static_cast<void *>(p)) T(args...)` starts a `T` lifetime at address `p` without allocating memory. Always cast `p` to `void *` so a class-specific overload cannot intercept the call. Not usable in `constexpr` contexts.
+- **`std::construct_at` (C++20, `<memory>`):** `std::construct_at(T *p, Args &&...args)` performs the equivalent placement construction, returns `p` pointing to the new live object, and is `constexpr`.
+- **`std::destroy_at` (C++17, `constexpr` in C++20):** Calls `p->~T()` (or destroys array elements in reverse order in C++20) to end lifetime without freeing memory. Calling `std::destroy_at` on unconstructed or already-destroyed storage is **UB**.
+
+### `std::uninitialized_copy`
+
+`std::uninitialized_copy(first, last, d_first)` constructs elements from `[first, last)` into raw storage starting at `d_first`. Its main value over a manual loop is **exception safety**: if any element's copy constructor throws mid-way, it runs destructors on every element already constructed in the destination buffer before rethrowing.
+
+### `std::launder`: Pointer Provenance & Strict Aliasing
+
+In the C++ abstract machine, a pointer identifies a specific **object instance**, not just a numeric address. If you destroy an object at `p` and construct a new object at the exact same address, reusing an existing pointer `p` is **UB** whenever:
+
+- The new object has a different type, or
+- The type has any `const` or reference non-static data members (even when reconstructing the exact same type).
+
+Without a barrier, the optimizer is permitted to assume `const` fields never changed or devirtualize using the previous object's dynamic type. `std::launder(T *p)` (`<new>`, C++17) acts as an optimization barrier returning a pointer to the currently live `T` at that address.
+
+```cpp
+#include <cstddef>
+#include <memory>
+#include <new>
+
+struct Packet {
+    const int id;
+    double payload;
+};
+
+int reuseSlot() {
+    alignas(Packet) std::byte storage[sizeof(Packet)];
+    Packet *p = std::construct_at(reinterpret_cast<Packet *>(storage), Packet{1, 2.5});
+    std::destroy_at(p);
+
+    // Reconstruct in place without capturing the returned pointer:
+    ::new (static_cast<void *>(p)) Packet{2, 9.0};
+
+    // Accessing p->id directly here is UB (const member + stale provenance).
+    Packet *live = std::launder(p);
+    int out = live->id;
+    std::destroy_at(live);
+    return out;
+}
+```
+
+<Aside type="danger" title="std::launder UB Preconditions">
+  `std::launder(p)` does not conjure a valid object. Calling it is **UB** unless
+  a `T` object is genuinely within its lifetime at that address, every byte
+  reachable through the returned pointer is reachable through `p` (you cannot
+  launder a pointer to a struct member into a pointer to the enclosing struct),
+  and `T` is neither `void` nor a function type.
+</Aside>
+
+---
+
+## Alignment & Capacity Utilities
+
+### `std::align`
+
+`void *std::align(std::size_t alignment, std::size_t size, void *&ptr, std::size_t &space)` (`<memory>`) finds the first address `>= ptr` aligned to `alignment` inside a buffer of `space` bytes:
+
+- **Precondition:** `alignment` must be a power of two (non-power-of-two is **UB**).
+- **On success:** Advances `ptr` to the aligned address, **decrements `space` only by the alignment padding consumed** (not by `size`), and returns the new `ptr`. You must advance `ptr` and subtract `size` yourself before the next bump allocation.
+- **On failure:** Leaves `ptr` and `space` untouched and returns `nullptr`.
+
+### `std::assume_aligned` (C++20)
+
+`std::assume_aligned<N>(T *ptr)` (`<memory>`) informs the optimizer that `ptr` is aligned to at least `N` bytes (`N` must be a power of two). Compilers use this to emit aligned SIMD loads/stores (such as `vmovaps`) and elide scalar alignment prologues.
+
+- **UB warning:** If `ptr` is not actually `N`-byte aligned at runtime, behavior is **UB**—typically crashing with a general-protection fault on x86-64 aligned vector instructions or miscompiling.
+
+### `std::to_address` (C++20)
+
+`std::to_address(p)` (`<memory>`) extracts a raw `T *` from a raw pointer, smart pointer, or `std::contiguous_iterator` **without dereferencing** it—preventing the classic **UB** of writing `&*it` on an `end()` iterator or empty span. It resolves in order: raw pointer identity, `std::pointer_traits<Ptr>::to_address(p)` if well-formed, or recursive `std::to_address(p.operator->())`.
+
+```cpp
+#include <cstddef>
+#include <memory>
+#include <span>
+
+void zeroAligned32(std::span<float> buf) {
+    float *raw = std::to_address(buf.begin()); // Safe even when buf.empty()
+    if (!buf.empty()) {
+        float *aligned = std::assume_aligned<32>(raw); // UB unless 32-byte aligned
+        for (std::size_t i = 0; i < buf.size(); ++i) {
+            aligned[i] = 0.0f;
+        }
+    }
+}
+```
+
+---
+
+## Stack-Backed `std::pmr::monotonic_buffer_resource` Example
+
+Passing `std::pmr::null_memory_resource()` as the upstream resource guarantees zero hidden heap allocations: if the stack arena fills up, allocation throws `std::bad_alloc` immediately. Because `std::pmr::vector` uses `polymorphic_allocator`, uses-allocator construction automatically forwards `&pool` into each `std::pmr::string` element as well.
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <iostream>
+#include <memory_resource>
+#include <string>
+#include <vector>
+
+int main() {
+    alignas(std::max_align_t) std::array<std::byte, 1024> stackArena{};
+    std::pmr::monotonic_buffer_resource pool{
+        stackArena.data(), stackArena.size(), std::pmr::null_memory_resource()};
+
+    // Declared after `pool` so `items` is destroyed before `pool`.
+    std::pmr::vector<std::pmr::string> items{&pool};
+    items.reserve(4);
+    items.emplace_back("ring-0");
+    items.emplace_back("bump-allocator-string-long-enough-to-bypass-sso");
+
+    for (const auto &s : items) {
+        std::cout << s << '\n';
+    }
+    return 0;
+}
+```

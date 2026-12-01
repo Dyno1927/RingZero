@@ -1,0 +1,193 @@
+---
+title: "<type_traits>, <concepts> & <bit>"
+description: "Compile-time type introspection, C++20 concepts, SFINAE replacement, and low-level bit manipulation with <bit>."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Modern C++ shifts type checks, dispatch, and bit-level operations to compile time using `<type_traits>`, C++20 `<concepts>` (with iterator concepts in `<iterator>`), and `<bit>`.
+
+---
+
+## `<type_traits>` & `if constexpr`
+
+`<type_traits>` exposes compile-time predicates (`_v` variable templates since C++17) that query layout, triviality, and exception guarantees.
+
+| Trait                                     | Meaning                                                                                              | Primary Use Case                                       |
+| :---------------------------------------- | :--------------------------------------------------------------------------------------------------- | :----------------------------------------------------- |
+| `std::is_trivially_copyable_v<T>`         | Value representation can be copied as raw bytes (no user-provided copy/move/destructor, no virtuals) | Safe serialization, `std::memcpy`, `std::bit_cast`     |
+| `std::is_standard_layout_v<T>`            | C-compatible struct layout; pointer to struct is pointer-interconvertible with its first member      | C ABI interop, `offsetof`                              |
+| `std::is_nothrow_move_constructible_v<T>` | Move constructor is declared `noexcept`                                                              | `std::vector` reallocation via `std::move_if_noexcept` |
+
+<Aside type="caution">
+- **Pointer-interconvertibility & `offsetof`**: Using `offsetof` on a non-standard-layout type is conditionally-supported (implementation-defined or ill-formed).
+- **`std::memcpy` and lifetime**: `std::is_trivially_copyable_v<T>` permits copying `T` objects to/from raw byte storage (`std::byte` / `unsigned char`) or between existing `T` objects via `std::memcpy`. Copying raw bytes of one type directly onto another unrelated type via `reinterpret_cast` still risks **Undefined Behavior (UB)** under strict aliasing rules; use `std::bit_cast` instead.
+</Aside>
+
+### `if constexpr` Dispatch
+
+`if constexpr` (C++17) evaluates a constant expression at compile time and discards the untaken branch during template instantiation, removing the need for tag-dispatch overloads:
+
+```cpp
+#include <cstring>
+#include <type_traits>
+#include <vector>
+
+template <typename T>
+void serialize(const T& value, std::vector<unsigned char>& out) {
+    if constexpr (std::is_trivially_copyable_v<T>) {
+        const auto offset = out.size();
+        out.resize(offset + sizeof(T));
+        std::memcpy(out.data() + offset, &value, sizeof(T));
+    } else {
+        value.serializeTo(out); // Discarded and not instantiated when T is trivially copyable
+    }
+}
+```
+
+If `T` does not declare its move constructor `noexcept`, `std::is_nothrow_move_constructible_v<T>` evaluates to `false`, forcing `std::vector` to copy elements on reallocation to preserve the strong exception guarantee.
+
+---
+
+## `<concepts>` (C++20)
+
+Concepts constrain template parameters directly with named boolean predicates, producing concise diagnostics instead of deep SFINAE substitution failures.
+
+### Replacing `std::enable_if` with `requires`
+
+```cpp
+#include <concepts>
+#include <type_traits>
+
+// C++17 SFINAE with std::enable_if
+template <typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+T addOneLegacy(T x) {
+    return x + 1;
+}
+
+// C++20 Concept constraint
+template <std::integral T>
+T addOne(T x) {
+    return x + 1;
+}
+```
+
+### Standard Concepts & Custom `requires` Clauses
+
+- `std::integral<T>` (`<concepts>`): satisfied by signed/unsigned integer types, `bool`, and character types (`char`, `wchar_t`, `char8_t`, `char16_t`, `char32_t`).
+- `std::contiguous_iterator<I>` (`<iterator>`): satisfied by random-access iterators whose elements occupy contiguous memory (raw pointers, `std::vector::iterator`, `std::span::iterator`).
+
+Custom constraints combine `concept` definitions with `requires` expressions checking valid operations and return types:
+
+```cpp
+#include <concepts>
+#include <iterator>
+#include <ranges>
+
+template <typename R>
+concept ContiguousByteRange =
+    std::ranges::range<R> &&
+    std::contiguous_iterator<std::ranges::iterator_t<R>> &&
+    requires(std::ranges::range_value_t<R> elem) {
+        requires sizeof(elem) == 1;
+        { elem } -> std::convertible_to<unsigned char>;
+    };
+
+template <typename T>
+    requires std::integral<T> && (sizeof(T) >= 4)
+constexpr T maskLowByte(T value) noexcept {
+    return value & static_cast<T>(0xFF);
+}
+```
+
+---
+
+## `<bit>` (C++20)
+
+`<bit>` standardizes endianness inspection, UB-free type punning, and hardware-accelerated bit operations without compiler intrinsics (`__builtin_popcount`, `_BitScanReverse`).
+
+### `std::bit_cast`: Type-Punning Without UB
+
+Reading an inactive `union` member or dereferencing a `reinterpret_cast` pointer to an unrelated type is **Undefined Behavior** in standard C++ (GCC and Clang permit union type-punning only as a non-standard **compiler extension**). `std::bit_cast<To>(from)` reinterprets the object representation safely and can be `constexpr`:
+
+- Requires `sizeof(To) == sizeof(From)`.
+- Requires `std::is_trivially_copyable_v<To>` and `std::is_trivially_copyable_v<From>`.
+
+```cpp
+#include <bit>
+#include <cstdint>
+
+constexpr std::uint32_t floatBits(float f) noexcept {
+    return std::bit_cast<std::uint32_t>(f);
+}
+```
+
+<Aside type="note">
+  Reading uninitialized or padding bits through `std::bit_cast` produces
+  unspecified values at runtime and is ill-formed in `constexpr` constant
+  evaluation.
+</Aside>
+
+### `std::endian`
+
+`std::endian` detects byte order at compile time (`std::endian::little`, `std::endian::big`, `std::endian::native` — values are **implementation-defined**):
+
+```cpp
+#include <bit>
+
+constexpr bool isLittleEndian() noexcept {
+    return std::endian::native == std::endian::little;
+}
+```
+
+On mixed-endian architectures, `std::endian::native` equals neither `little` nor `big`.
+
+### Bit-Counting & Power-of-Two Utilities
+
+The bit functions in `<bit>` accept **only unsigned integer types** (`unsigned char`, `unsigned short`, `unsigned int`, `unsigned long`, `unsigned long long`, or extended unsigned integer types). Passing signed types, `bool`, or `char` is ill-formed.
+
+| Function                 | Return Type | Semantics                                                                                          |
+| :----------------------- | :---------- | :------------------------------------------------------------------------------------------------- |
+| `std::popcount(x)`       | `int`       | Count of `1` bits in `x`                                                                           |
+| `std::countl_zero(x)`    | `int`       | Count of consecutive `0` bits from the most significant bit (`sizeof(x) * CHAR_BIT` when `x == 0`) |
+| `std::has_single_bit(x)` | `bool`      | `true` iff `x` is a power of two (exactly one `1` bit; `false` for `0`)                            |
+
+---
+
+## Complete C++20 Example
+
+```cpp
+#include <bit>
+#include <concepts>
+#include <cstdint>
+#include <iostream>
+#include <type_traits>
+
+template <typename From>
+concept BitInspectable =
+    std::is_trivially_copyable_v<From> &&
+    (sizeof(From) == sizeof(std::uint32_t) || sizeof(From) == sizeof(std::uint64_t));
+
+template <BitInspectable T>
+void inspectBits(const T& value) {
+    using UInt = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+    const UInt raw = std::bit_cast<UInt>(value);
+
+    std::cout << "native little-endian: " << std::boolalpha
+              << (std::endian::native == std::endian::little) << '\n'
+              << "popcount:             " << std::popcount(raw) << '\n'
+              << "leading zeros:        " << std::countl_zero(raw) << '\n'
+              << "power of two bits:    " << std::has_single_bit(raw) << '\n';
+}
+
+template <std::integral T>
+    requires std::is_unsigned_v<T>
+constexpr int bitWidthHint(T x) noexcept {
+    return x == 0 ? 0 : static_cast<int>(sizeof(T) * 8) - std::countl_zero(x);
+}
+
+int main() {
+    inspectBits(1.0f); // IEEE-754 float32: 0x3F800000 -> popcount = 7, countl_zero = 2
+    std::cout << "bit width of 16u:     " << bitWidthHint(16u) << '\n';
+}
+```
