@@ -40,10 +40,10 @@
         --warn-bg-light: #fbf0dd;
         --warn-text-light: #8a5a12;
 
-        --font-sans: 'IBM Plex Sans', system-ui, sans-serif;
-        --font-mono: 'IBM Plex Mono', 'SF Mono', monospace;
+        --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+        --font-mono: "IBM Plex Mono", "SF Mono", monospace;
       }
-      [data-theme='dark'] {
+      [data-theme="dark"] {
         --bg: var(--bg-dark);
         --surface: var(--surface-dark);
         --surface2: var(--surface2-dark);
@@ -59,7 +59,7 @@
         --warn-text: var(--warn-text-dark);
         color-scheme: dark;
       }
-      [data-theme='light'] {
+      [data-theme="light"] {
         --bg: var(--bg-light);
         --surface: var(--surface-light);
         --surface2: var(--surface2-light);
@@ -492,8 +492,8 @@
         syscore
       </div>
       <div class="nav-links">
-        <span class="current">C</span><span>C++</span><span>Roadmaps</span><span>Libraries</span
-        ><span>Projects</span>
+        <span class="current">C</span><span>C++</span><span>Roadmaps</span
+        ><span>Libraries</span><span>Projects</span>
       </div>
       <div style="display: flex; align-items: center">
         <div class="search-pill">search docs <kbd>⌘K</kbd></div>
@@ -525,8 +525,8 @@
         </div>
         <h1>systems programming, explained from the metal up</h1>
         <p>
-          C and C++ internals, memory and the toolchain, OS and hardware interfaces — with buildable
-          projects and hidden reference solutions.
+          C and C++ internals, memory and the toolchain, OS and hardware
+          interfaces — with buildable projects and hidden reference solutions.
         </p>
         <div class="btn-row">
           <button class="btn-primary">start with C</button>
@@ -573,20 +573,24 @@
           <p class="breadcrumb">C / fundamentals / pointers</p>
           <h1>pointers</h1>
           <p>
-            A pointer holds the address of an object. Declaring one does not allocate storage for
-            the pointee — it must be initialized before it is dereferenced.
+            A pointer holds the address of an object. Declaring one does not
+            allocate storage for the pointee — it must be initialized before it
+            is dereferenced.
           </p>
           <div class="codeblock">
-            <span class="copy">copy</span>int x = 10;<br />int *p = &amp;x;<br />*p = 20;
+            <span class="copy">copy</span>int x = 10;<br />int *p = &amp;x;<br />*p
+            = 20;
             <span style="color: var(--text-faint)">// x is now 20</span>
           </div>
           <p>
-            Pointer arithmetic is scaled by the pointee's size, not by bytes. Incrementing an
-            <code>int*</code> moves it forward by <code>sizeof(int)</code>, not by one byte.
+            Pointer arithmetic is scaled by the pointee's size, not by bytes.
+            Incrementing an
+            <code>int*</code> moves it forward by <code>sizeof(int)</code>, not
+            by one byte.
           </p>
           <div class="note-warn">
-            Dereferencing an uninitialized or dangling pointer is undefined behavior, not a
-            guaranteed crash.
+            Dereferencing an uninitialized or dangling pointer is undefined
+            behavior, not a guaranteed crash.
           </div>
         </div>
         <div class="toc">
@@ -602,12 +606,14 @@
     <div class="view" id="view-project">
       <div class="project">
         <div class="proj-tags">
-          <span class="tag diff">intermediate</span><span class="tag lang">C</span>
+          <span class="tag diff">intermediate</span
+          ><span class="tag lang">C</span>
         </div>
         <h1>build a thread pool</h1>
         <p>
-          A fixed set of worker threads pulling tasks from a shared queue. Teaches synchronization
-          primitives and work distribution under contention.
+          A fixed set of worker threads pulling tasks from a shared queue.
+          Teaches synchronization primitives and work distribution under
+          contention.
         </p>
         <p class="stage-label">implementation stages</p>
         <div class="stages">
@@ -630,46 +636,51 @@
 
     <script>
       var root = document.documentElement;
-      var themeToggle = document.getElementById('themeToggle');
-      var themeIcon = document.getElementById('themeIcon');
-      var themeLabel = document.getElementById('themeLabel');
-      themeToggle.addEventListener('click', function () {
-        var isDark = root.getAttribute('data-theme') === 'dark';
-        root.setAttribute('data-theme', isDark ? 'light' : 'dark');
-        themeIcon.innerHTML = isDark ? '&#9728;' : '&#9789;';
-        themeLabel.textContent = isDark ? 'light' : 'dark';
+      var themeToggle = document.getElementById("themeToggle");
+      var themeIcon = document.getElementById("themeIcon");
+      var themeLabel = document.getElementById("themeLabel");
+      themeToggle.addEventListener("click", function () {
+        var isDark = root.getAttribute("data-theme") === "dark";
+        root.setAttribute("data-theme", isDark ? "light" : "dark");
+        themeIcon.innerHTML = isDark ? "&#9728;" : "&#9789;";
+        themeLabel.textContent = isDark ? "light" : "dark";
       });
 
-      var tabs = document.querySelectorAll('.tab');
+      var tabs = document.querySelectorAll(".tab");
       tabs.forEach(function (tab) {
-        tab.addEventListener('click', function () {
+        tab.addEventListener("click", function () {
           tabs.forEach(function (t) {
-            t.classList.remove('active');
+            t.classList.remove("active");
           });
-          tab.classList.add('active');
-          document.querySelectorAll('.view').forEach(function (v) {
-            v.classList.remove('active');
+          tab.classList.add("active");
+          document.querySelectorAll(".view").forEach(function (v) {
+            v.classList.remove("active");
           });
-          document.getElementById('view-' + tab.getAttribute('data-view')).classList.add('active');
+          document
+            .getElementById("view-" + tab.getAttribute("data-view"))
+            .classList.add("active");
         });
       });
 
       var revealed = false;
-      document.getElementById('solutionToggle').addEventListener('click', function () {
-        revealed = !revealed;
-        var body = document.getElementById('solutionBody');
-        var btn = document.getElementById('revealBtn');
-        if (revealed) {
-          body.textContent =
-            'typedef struct { void (*fn)(void*); void *arg; } task_t;\n\ntypedef struct {\n    task_t *items;\n    size_t head, tail, count, cap;\n    pthread_mutex_t lock;\n    pthread_cond_t not_empty;\n    int shutdown;\n} queue_t;\n\nvoid *worker(void *arg) {\n    queue_t *q = arg;\n    for (;;) {\n        pthread_mutex_lock(&q->lock);\n        while (q->count == 0 && !q->shutdown)\n            pthread_cond_wait(&q->not_empty, &q->lock);\n        if (q->shutdown && q->count == 0) {\n            pthread_mutex_unlock(&q->lock);\n            return NULL;\n        }\n        task_t t = q->items[q->head];\n        q->head = (q->head + 1) % q->cap;\n        q->count--;\n        pthread_mutex_unlock(&q->lock);\n        t.fn(t.arg);\n    }\n}';
-          body.classList.add('revealed');
-          btn.textContent = 'hide';
-        } else {
-          body.textContent = 'hidden until you reveal it — try the stages above first';
-          body.classList.remove('revealed');
-          btn.textContent = 'reveal';
-        }
-      });
+      document
+        .getElementById("solutionToggle")
+        .addEventListener("click", function () {
+          revealed = !revealed;
+          var body = document.getElementById("solutionBody");
+          var btn = document.getElementById("revealBtn");
+          if (revealed) {
+            body.textContent =
+              "typedef struct { void (*fn)(void*); void *arg; } task_t;\n\ntypedef struct {\n    task_t *items;\n    size_t head, tail, count, cap;\n    pthread_mutex_t lock;\n    pthread_cond_t not_empty;\n    int shutdown;\n} queue_t;\n\nvoid *worker(void *arg) {\n    queue_t *q = arg;\n    for (;;) {\n        pthread_mutex_lock(&q->lock);\n        while (q->count == 0 && !q->shutdown)\n            pthread_cond_wait(&q->not_empty, &q->lock);\n        if (q->shutdown && q->count == 0) {\n            pthread_mutex_unlock(&q->lock);\n            return NULL;\n        }\n        task_t t = q->items[q->head];\n        q->head = (q->head + 1) % q->cap;\n        q->count--;\n        pthread_mutex_unlock(&q->lock);\n        t.fn(t.arg);\n    }\n}";
+            body.classList.add("revealed");
+            btn.textContent = "hide";
+          } else {
+            body.textContent =
+              "hidden until you reveal it — try the stages above first";
+            body.classList.remove("revealed");
+            btn.textContent = "reveal";
+          }
+        });
     </script>
   </body>
 </html>
