@@ -1,7 +1,10 @@
 ---
+import UiPreferences from "./UiPreferences.astro";
 ---
 
-<theme-toggle>
+<div class="ring0-header-controls">
+  <UiPreferences />
+  <theme-toggle>
   <button
     type="button"
     class="theme-toggle-btn"
@@ -49,6 +52,7 @@
     <span class="theme-label">system</span>
   </button>
 </theme-toggle>
+</div>
 
 <script>
   class ThemeToggle extends HTMLElement {

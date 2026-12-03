@@ -1,0 +1,246 @@
+---
+---
+
+<ring0-prefs>
+  <button
+    type="button"
+    class="ring0-prefs-btn"
+    aria-label="Reading & UI preferences"
+    title="Reading & UI preferences"
+    aria-expanded="false"
+  >
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="15"
+      height="15"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3"></circle>
+      <path
+        d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
+      ></path>
+    </svg>
+  </button>
+
+  <div class="ring0-prefs-panel" hidden role="dialog" aria-label="Reading preferences">
+    <div class="ring0-prefs-header">
+      <span>Reading &amp; UI Settings</span>
+      <button type="button" class="ring0-prefs-close" aria-label="Close settings">×</button>
+    </div>
+
+    <div class="ring0-prefs-group">
+      <label for="ring0-term-trigger">Term meaning box trigger</label>
+      <select id="ring0-term-trigger">
+        <option value="click">Click</option>
+        <option value="hover">Hover</option>
+      </select>
+    </div>
+
+    <div class="ring0-prefs-group">
+      <label for="ring0-term-pos">Term meaning box position</label>
+      <select id="ring0-term-pos">
+        <option value="popover">Near term (popover)</option>
+        <option value="bottom">Bottom corner</option>
+      </select>
+    </div>
+
+    <div class="ring0-prefs-group">
+      <label for="ring0-toast-enabled">Toast notifications</label>
+      <select id="ring0-toast-enabled">
+        <option value="on">On</option>
+        <option value="off">Off</option>
+      </select>
+    </div>
+
+    <div class="ring0-prefs-group">
+      <label for="ring0-toast-duration">Toast duration</label>
+      <select id="ring0-toast-duration">
+        <option value="2000">2 seconds</option>
+        <option value="4000">4 seconds</option>
+        <option value="6000">6 seconds</option>
+      </select>
+    </div>
+  </div>
+</ring0-prefs>
+
+<div id="ring0-term-box" class="ring0-term-box" hidden role="tooltip">
+  <div class="ring0-term-box-head">
+    <strong id="ring0-term-box-title"></strong>
+    <button type="button" id="ring0-term-box-close" aria-label="Close definition">×</button>
+  </div>
+  <p id="ring0-term-box-def"></p>
+</div>
+
+<div id="ring0-toast-stack" class="ring0-toast-stack" aria-live="polite"></div>
+
+<script>
+  (() => {
+    if (window.__ring0UiInit) return;
+    window.__ring0UiInit = true;
+
+    const STORAGE_KEY = "ring0:prefs";
+    const defaults = {
+      termTrigger: "click",
+      termPos: "popover",
+      toastEnabled: "on",
+      toastDuration: 4000,
+    };
+
+    const loadPrefs = () => {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return { ...defaults };
+        return { ...defaults, ...JSON.parse(raw) };
+      } catch {
+        return { ...defaults };
+      }
+    };
+
+    const savePrefs = (prefs) => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+      } catch {
+        // Ignore storage restrictions
+      }
+    };
+
+    let prefs = loadPrefs();
+
+    const showToast = (message) => {
+      if (prefs.toastEnabled !== "on") return;
+      const stack = document.getElementById("ring0-toast-stack");
+      if (!stack) return;
+      const toast = document.createElement("div");
+      toast.className = "ring0-toast";
+      toast.textContent = message;
+      stack.appendChild(toast);
+      setTimeout(() => {
+        toast.classList.add("ring0-toast-hide");
+        setTimeout(() => toast.remove(), 200);
+      }, Number(prefs.toastDuration) || 4000);
+    };
+
+    window.ring0Toast = showToast;
+
+    const termBox = document.getElementById("ring0-term-box");
+    const termTitle = document.getElementById("ring0-term-box-title");
+    const termDef = document.getElementById("ring0-term-box-def");
+    const termClose = document.getElementById("ring0-term-box-close");
+
+    const hideTermBox = () => {
+      if (termBox) termBox.hidden = true;
+    };
+
+    const showTermBox = (el) => {
+      if (!termBox || !termTitle || !termDef) return;
+      termTitle.textContent = el.dataset.termTitle || "";
+      termDef.textContent = el.dataset.termDef || "";
+      termBox.hidden = false;
+
+      if (prefs.termPos === "bottom") {
+        termBox.classList.add("ring0-term-box-fixed");
+        termBox.style.top = "";
+        termBox.style.left = "";
+      } else {
+        termBox.classList.remove("ring0-term-box-fixed");
+        const rect = el.getBoundingClientRect();
+        const top = Math.min(window.innerHeight - 140, rect.bottom + 8);
+        const left = Math.max(12, Math.min(window.innerWidth - 312, rect.left));
+        termBox.style.top = `${top}px`;
+        termBox.style.left = `${left}px`;
+      }
+    };
+
+    termClose?.addEventListener("click", hideTermBox);
+
+    document.addEventListener("click", (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const termEl = target.closest(".ring0-term");
+      if (termEl) {
+        if (prefs.termTrigger === "click") showTermBox(termEl);
+        return;
+      }
+      if (termBox && !termBox.contains(target)) {
+        hideTermBox();
+      }
+    });
+
+    document.addEventListener("mouseover", (e) => {
+      if (prefs.termTrigger !== "hover") return;
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const termEl = target.closest(".ring0-term");
+      if (termEl) showTermBox(termEl);
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") hideTermBox();
+    });
+
+    class Ring0Prefs extends HTMLElement {
+      connectedCallback() {
+        const btn = this.querySelector(".ring0-prefs-btn");
+        const panel = this.querySelector(".ring0-prefs-panel");
+        const closeBtn = this.querySelector(".ring0-prefs-close");
+        const triggerSel = this.querySelector("#ring0-term-trigger");
+        const posSel = this.querySelector("#ring0-term-pos");
+        const toastSel = this.querySelector("#ring0-toast-enabled");
+        const durSel = this.querySelector("#ring0-toast-duration");
+
+        if (!btn || !panel) return;
+
+        if (triggerSel) triggerSel.value = prefs.termTrigger;
+        if (posSel) posSel.value = prefs.termPos;
+        if (toastSel) toastSel.value = prefs.toastEnabled;
+        if (durSel) durSel.value = String(prefs.toastDuration);
+
+        const togglePanel = (open) => {
+          panel.hidden = !open;
+          btn.setAttribute("aria-expanded", String(open));
+        };
+
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          togglePanel(panel.hidden);
+        });
+
+        closeBtn?.addEventListener("click", () => togglePanel(false));
+
+        document.addEventListener("click", (e) => {
+          if (!this.contains(e.target)) togglePanel(false);
+        });
+
+        const update = (msg) => {
+          prefs = {
+            termTrigger: triggerSel?.value || "click",
+            termPos: posSel?.value || "popover",
+            toastEnabled: toastSel?.value || "on",
+            toastDuration: Number(durSel?.value || 4000),
+          };
+          savePrefs(prefs);
+          hideTermBox();
+          showToast(msg);
+        };
+
+        triggerSel?.addEventListener("change", () => update("Term trigger updated"));
+        posSel?.addEventListener("change", () => update("Term box position updated"));
+        toastSel?.addEventListener("change", () => {
+          const wasOn = toastSel.value === "on";
+          update(wasOn ? "Toasts enabled" : "Toasts disabled");
+        });
+        durSel?.addEventListener("change", () => update("Toast duration updated"));
+      }
+    }
+
+    if (!customElements.get("ring0-prefs")) {
+      customElements.define("ring0-prefs", Ring0Prefs);
+    }
+  })();
+</script>

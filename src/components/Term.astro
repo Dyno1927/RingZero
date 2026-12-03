@@ -1,0 +1,25 @@
+---
+import { glossary } from "../data/glossary";
+
+interface Props {
+  id: string;
+}
+
+const { id } = Astro.props;
+const entry = glossary[id];
+
+if (!entry) {
+  throw new Error(`Unknown glossary term id: "${id}"`);
+}
+---
+
+<button
+  type="button"
+  class="ring0-term"
+  data-term-id={id}
+  data-term-title={entry.term}
+  data-term-def={entry.short}
+  aria-label={`${entry.term}: ${entry.short}`}
+>
+  <slot>{entry.term}</slot>
+</button>
