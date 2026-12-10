@@ -1,0 +1,161 @@
+---
+title: "std::shared_ptr & std::weak_ptr"
+description: "Plain-English guide to shared ownership, reference counting, breaking cycles with std::weak_ptr, and control block internals."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: Plain-English Guide
+
+### When You Need Shared Ownership
+
+Use `std::unique_ptr` by default for single-owner heap memory. Reach for `std::shared_ptr<T>` (from `<memory>`) only when multiple independent owners need to keep the same object alive and no single scope owns its lifetime—such as shared caches, graph nodes, or async callbacks that may outlive the caller.
+
+`std::shared_ptr<T>` uses <Term id="raii" /> with reference counting:
+
+- Copying a `std::shared_ptr` increments the owner count.
+- Destroying or resetting a `std::shared_ptr` decrements the owner count.
+- When the last owning `std::shared_ptr` goes away (count reaches `0`), `T` is destroyed automatically.
+
+Prefer `std::make_shared<T>(args...)` to construct shared objects instead of calling `new` directly:
+
+```cpp
+#include <memory>
+#include <string>
+
+auto config = std::make_shared<std::string>("prod");
+auto copy = config; // Both share ownership; strong count is 2
+```
+
+### Non-Owning Observation with `std::weak_ptr`
+
+`std::weak_ptr<T>` observes an object managed by `std::shared_ptr<T>` without incrementing the owner count or keeping the object alive.
+
+Because the object might be destroyed at any time, you cannot dereference a `std::weak_ptr` directly. Call `.lock()` to atomically promote it to a temporary `std::shared_ptr<T>`:
+
+- If the object is still alive, `.lock()` returns a non-null `std::shared_ptr<T>` (incrementing the strong count for as long as you hold it).
+- If the object was already destroyed, `.lock()` returns an empty `std::shared_ptr<T>`.
+
+<Aside type="note">
+  Prefer `if (auto sp = wp.lock())` over checking `wp.expired()` and then
+  locking. In multi-threaded code, the object can be destroyed between
+  `expired()` returning `false` and a subsequent `lock()`.
+</Aside>
+
+### Example: Breaking a Parent/Child Cycle
+
+If a parent holds a `std::shared_ptr` to its child and the child holds a `std::shared_ptr` back to its parent, their owner counts never drop to `0`. Using `std::weak_ptr` for the back-reference breaks the cycle:
+
+```cpp
+#include <iostream>
+#include <memory>
+
+struct Parent;
+
+struct Child {
+    std::weak_ptr<Parent> parent; // Non-owning: breaks the cycle
+    ~Child() { std::cout << "Child destroyed\n"; }
+};
+
+struct Parent {
+    std::shared_ptr<Child> child;
+    ~Parent() { std::cout << "Parent destroyed\n"; }
+};
+
+int main() {
+    auto p = std::make_shared<Parent>();
+    auto c = std::make_shared<Child>();
+
+    p->child = c;
+    c->parent = p; // Weak reference: Parent strong count stays 1
+
+    if (auto lockedParent = c->parent.lock()) {
+        std::cout << "Parent is still alive\n";
+    }
+} // p and c go out of scope -> Parent destroyed, then Child destroyed
+```
+
+### Common Mistakes
+
+<Aside type="caution">
+  **Double free from a raw pointer (<Term id="ub" />
+  ):** Never construct two independent `std::shared_ptr` objects from the same
+  raw pointer. Each call creates a separate reference count, freeing the same
+  memory twice when both go out of scope.
+</Aside>
+
+```cpp
+int* raw = new int(42);
+std::shared_ptr<int> a(raw);
+std::shared_ptr<int> b(raw); // UB: two separate control blocks -> double free
+```
+
+Always copy an existing `std::shared_ptr` (`auto b = a;`) or use `std::make_shared`. If a member function needs a `std::shared_ptr` to `this`, inherit from `std::enable_shared_from_this<T>` and call `shared_from_this()`.
+
+**Reference cycles leaking memory:** Holding mutual `std::shared_ptr` references (for example, doubly linked nodes or parent/child pairs) pins both strong counts at `>= 1` after external handles go out of scope. Destructors never run, leaking both objects until the process exits. Break at least one edge in every cycle with `std::weak_ptr`.
+
+---
+
+## Layer 2: Systems Internals
+
+### 16-Byte Stack Footprint
+
+On 64-bit targets, both `std::shared_ptr<T>` and `std::weak_ptr<T>` occupy **16 bytes** (two pointers, `2 * sizeof(void*)`) compared to `8` bytes for a raw pointer or standard `std::unique_ptr<T>`:
+
+```text
+std::shared_ptr<T> (16 bytes)
+┌──────────────────────┐
+│ T* ptr               ├──────────► [ Managed Object T ]
+├──────────────────────┤
+│ ControlBlock* ctrl   ├────┐
+└──────────────────────┘    │
+                            ▼
+                 ┌─────────────────────────────────┐
+                 │ Control Block                   │
+                 │ - atomic strong_count           │
+                 │ - atomic weak_count             │
+                 │ - type-erased deleter / vtable  │
+                 │ - allocator (if provided)       │
+                 └─────────────────────────────────┘
+```
+
+Storing the direct `T*` inside the handle instead of chasing `ctrl->ptr` avoids an extra indirection on every dereference (`*sp` / `sp->`). It also enables the **aliasing constructor** (`std::shared_ptr<Member>(owner, &owner->member)`), where `ptr` points to a subobject while `ctrl` keeps the enclosing object alive.
+
+### Control Block Layout & `std::make_shared`
+
+The control block tracks two atomic counters and type-erased cleanup metadata:
+
+1. **Strong count:** Number of active `std::shared_ptr` owners. When it drops to `0`, the managed object's destructor (`~T()`) runs.
+2. **Weak count:** Tracks active `std::weak_ptr` observers (in standard implementations like libstdc++ and libc++, strong owners collectively hold `+1` on the weak count, decremented when the strong count hits `0`). The control block itself is freed only when the weak count reaches `0`.
+3. **Deleter & Allocator:** Stored type-erased inside the control block. This is why a `std::shared_ptr<Base>` or `std::shared_ptr<void>` still runs the original `Derived` deleter even if `Base` lacks a virtual destructor.
+
+Comparing allocation strategies:
+
+| Construction                     | Heap Allocations  | Layout                                          |
+| :------------------------------- | :---------------- | :---------------------------------------------- |
+| `std::shared_ptr<T>(new T(...))` | **2 allocations** | `T` and `ControlBlock` on separate heap chunks  |
+| `std::make_shared<T>(...)`       | **1 allocation**  | `[ ControlBlock \| T ]` in one contiguous block |
+
+`std::make_shared` halves allocator calls and improves cache locality because the control block and `T` sit adjacent in memory.
+
+<Aside type="note">
+  **`make_shared` memory retention trade-off:** Because `T` and the control
+  block share one allocation, `T`'s destructor runs immediately when the strong
+  count reaches `0`, but the raw bytes occupied by `T` remain allocated until
+  the last `std::weak_ptr` is destroyed. Avoid `make_shared` for huge objects
+  paired with long-lived `weak_ptr`s.
+</Aside>
+
+### Atomic Refcount Cost Across Threads
+
+Multiple threads can safely copy or destroy separate `std::shared_ptr` instances pointing to the same control block because refcount updates are atomic:
+
+- **Increment (copy):** An atomic fetch-add (`lock xadd` on x86-64, `ldadd` / `ldaddal` on ARM64 with LSE) with relaxed ordering—if the calling thread already holds a `shared_ptr`, the strong count is already `>= 1`.
+- **Decrement (destroy/reset):** An atomic fetch-sub with release-acquire synchronization (`acq_rel`, or `release` decrement plus an `acquire` fence before destruction) so all mutations to `T` on other threads happen-before the final thread runs `~T()`.
+
+Under high multi-core contention, copying and destroying `std::shared_ptr` by value bounces the control block's cache line between cores. Pass `const std::shared_ptr<T>&` (or `T&` / `T*` when the caller already guarantees lifetime) to avoid redundant atomic refcount traffic.
+
+<Aside type="caution">
+Atomic refcounting only protects the **control block**, not `T` itself. Concurrent writes to `T` still require a mutex or atomics. Likewise, mutating the *same* `std::shared_ptr` object concurrently from two threads (one reading, one resetting) is a data race (<Term id="ub" />); use `std::atomic<std::shared_ptr<T>>` (C++20) if you need lock-free/synchronized shared-pointer swaps.
+</Aside>

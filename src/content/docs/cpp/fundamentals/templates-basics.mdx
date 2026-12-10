@@ -1,0 +1,81 @@
+---
+title: "Templates: Basics & Instantiation"
+description: "Plain-English guide to function and class templates, type deduction, header-only rules, and compile-time code generation."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+## Layer 1: The Plain-English Mental Model
+
+A **template** is a blueprint that tells the compiler how to generate a function or class for any type you give it.
+
+Instead of writing `clampInt`, `clampFloat`, and `clampDouble` by hand, you write one `template <typename T>` blueprint. When you call `clamp(5, 0, 10)`, the compiler stamps out the `int` version at compile time—zero runtime cost.
+
+### Minimal Runnable Example
+
+```cpp
+#include <cstddef>
+#include <iostream>
+
+// Function template
+template <typename T>
+T clampValue(T val, T lo, T hi) {
+    if (val < lo) return lo;
+    if (val > hi) return hi;
+    return val;
+}
+
+// Class template with a non-type template parameter (size_t N)
+template <typename T, std::size_t N>
+struct FixedArray {
+    T data[N]{};
+    constexpr std::size_t size() const noexcept { return N; }
+};
+
+int main() {
+    std::cout << clampValue(15, 0, 10) << '\n';     // T deduced as int
+    std::cout << clampValue(0.5, 0.0, 1.0) << '\n'; // T deduced as double
+
+    FixedArray<int, 4> arr;
+    std::cout << "Size: " << arr.size() << '\n';
+}
+```
+
+### Common Beginner Mistakes
+
+1. **Putting template definitions in `.cpp` files:** Templates are not compiled until they are used with a concrete type. If the definition lives in `foo.cpp` and `main.cpp` only includes `foo.hpp`, the linker fails with `undefined reference`. Keep template definitions in headers (`.hpp`).
+2. **Confusing `auto` parameters (C++20):** `auto add(auto a, auto b)` is just shorthand for a function template—each `auto` parameter gets its own deduced template type.
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+### Monomorphization & Code Bloat
+
+C++ templates use **monomorphization**: every distinct `(T, N)` combination generates separate machine code in the binary.
+
+- **Pros:** Full type safety, zero virtual dispatch, and aggressive compiler inlining.
+- **Cons:** Overusing templates with many different types increases binary size (instruction-cache pressure) and compile times.
+
+### Explicit Template Instantiation
+
+If you want to keep a heavy template's implementation in a `.cpp` file (for faster builds), you can explicitly instantiate the exact types you need:
+
+```cpp
+// math_utils.hpp
+template <typename T>
+T heavyCompute(T x);
+
+// math_utils.cpp
+template <typename T>
+T heavyCompute(T x) { return x * x; }
+
+template int heavyCompute<int>(int);
+template double heavyCompute<double>(double);
+```
+
+<Aside type="tip">
+  Use explicit instantiation when a template is only ever used with 2–3 known
+  types (e.g., `float` and `double` in a math library) to cut compile times
+  across large projects.
+</Aside>

@@ -1,0 +1,148 @@
+---
+title: "Templates: Variadics & Metaprogramming"
+description: "Plain-English guide to variadic templates, fold expressions, template specialization, and SFINAE."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: Plain-English Mental Model
+
+### Variadic Templates & Fold Expressions
+
+A variadic template accepts zero or more type arguments via a **parameter pack** (`typename... Args` for types, `Args... args` for function parameters). You can query the argument count at compile time with `sizeof...(Args)`.
+
+Before C++17, unpacking `args...` required recursive function overloads. C++17 **fold expressions** collapse a pack with a single binary operator at compile time:
+
+- **Unary right fold** `(args + ...)`: expands to `a0 + (a1 + a2)`. Fails to compile on an empty pack for most operators (except `&&`, `||`, and `,`).
+- **Unary left fold** `(... + args)`: expands to `((a0 + a1) + a2)`.
+- **Binary fold** `(args + ... + 0)` or `(0 + ... + args)`: supplies an initial value so empty packs evaluate cleanly (`0`).
+
+<Aside type="note">
+  Unlike C variadics (`...` / `va_arg`), where passing or reading a mismatched
+  type is **Undefined Behavior (UB)**, C++ variadic templates preserve every
+  argument's exact type at compile time.
+</Aside>
+
+### Template Specialization (Full & Partial)
+
+Specialization overrides a primary template for specific types:
+
+```cpp
+// Primary template
+template <typename T>
+struct TypeName {
+    static constexpr const char *value = "unknown";
+};
+
+// Full specialization: all parameters fixed
+template <>
+struct TypeName<int> {
+    static constexpr const char *value = "int";
+};
+
+// Partial specialization: matches a pattern (class/variable templates only)
+template <typename T>
+struct TypeName<T *> {
+    static constexpr const char *value = "pointer";
+};
+```
+
+Full specialization works for both class and function templates (though function overloading is preferred over specializing function templates). **Partial specialization is allowed only on class and variable templates**—never on function templates.
+
+### Minimal Runnable Example (C++20)
+
+```cpp
+#include <iostream>
+#include <string_view>
+
+template <typename... Args>
+void logAll(const Args &...args) {
+    // Unary fold over ',' evaluates to void() on an empty pack
+    ((std::cout << args << ' '), ...);
+    std::cout << '\n';
+}
+
+template <typename... Args>
+constexpr auto sumAll(Args... args) {
+    // Binary fold handles zero arguments safely
+    return (args + ... + 0);
+}
+
+int main() {
+    logAll("sum:", sumAll(1, 2, 3, 4), std::string_view{"done"});
+    logAll();
+    static_assert(sumAll(10, 20, 30) == 60);
+    static_assert(sumAll() == 0);
+}
+```
+
+### Common Mistakes
+
+- **Forgetting the base case in recursive variadic templates:** Peeling one argument (`First first, Rest... rest`) fails when `rest...` becomes empty unless a zero-argument overload exists or `if constexpr (sizeof...(rest) > 0)` guards the recursive call.
+- **Unreadable <Term id="sfinae" /> diagnostics:** Deeply nested `std::enable_if` expressions or unconstrained templates fail late during instantiation, producing long candidate-list errors instead of naming the violated requirement.
+- **Attempting partial specialization on a function template:** `template <typename T> void f<T *>(T *)` is ill-formed. Use an overload or `if constexpr` inside one function template.
+
+---
+
+## Layer 2: Systems Internals
+
+### From `std::enable_if` (SFINAE) to `if constexpr` & `<concepts>`
+
+<Term id="sfinae" /> (*Substitution Failure Is Not An Error*) means an invalid
+type or expression created while substituting template arguments into a
+**function signature** silently removes that overload from consideration instead
+of triggering a compile error. Errors inside a function body are still hard
+errors.
+
+C++17 `if constexpr` and C++20 `<concepts>` eliminate most `std::enable_if` boilerplate:
+
+```cpp
+#include <concepts>
+#include <type_traits>
+
+// Legacy SFINAE: cryptic signature, noisy diagnostics on failure
+template <typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+T addOneOld(T x) {
+    return x + 1;
+}
+
+// C++20 Concepts: constraint checked before instantiation
+template <std::integral T>
+constexpr T addOne(T x) {
+    return x + 1;
+}
+
+// C++17 if constexpr: untaken branch is discarded and not instantiated
+template <typename T>
+auto scaleIfIntegral(T val) {
+    if constexpr (std::integral<T>) {
+        return val * 2;
+    } else {
+        return val;
+    }
+}
+```
+
+- **`if constexpr`** evaluates the condition at compile time inside a template and discards the false branch without instantiating it for `T`, so branch-specific operations (like `* 2` on an integer) do not need to be valid for other types.
+- **`<concepts>`** evaluates constraints before template body instantiation, producing concise errors stating which concept failed.
+
+### Compile-Time Evaluation (`constexpr` / `consteval`) & Zero Overhead
+
+Each distinct set of template arguments generates a concrete function at compile time—no type-erasure wrappers, `va_list` stack walking, or virtual dispatch exist at runtime.
+
+- **`constexpr`**: _may_ execute at compile time when inputs are constant expressions, or execute as a normal function at runtime.
+- **`consteval` (C++20)**: declares an _immediate function_ that **must** execute at compile time; calling it with runtime-only values is a compile error.
+
+```cpp
+consteval int squareAtCompileTime(int n) {
+    return n * n;
+}
+
+constexpr int kSquared = squareAtCompileTime(5); // guaranteed compile-time constant
+```
+
+<Aside type="tip">
+  Templates deliver zero runtime dispatch overhead, at the cost of extra compile
+  time and binary size if instantiated across many distinct type combinations.
+</Aside>

@@ -1,161 +1,171 @@
 ---
-title: RAII and Lifetime Management in C++
-description: Resource Acquisition Is Initialization, deterministic destruction, and exception safety guarantees in C++.
+title: "RAII & Object Lifetimes"
+description: "Plain-English guide to Resource Acquisition Is Initialization (RAII), scope-bound cleanup, stack unwinding, and noexcept destructors."
 ---
 
-**RAII** (Resource Acquisition Is Initialization) is the core idiomatic pattern in modern C++ for managing system resources: heap memory, file descriptors, network sockets, mutex locks, and database handles.
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
 
-The guiding principle of RAII is:
+## Layer 1: Plain-English Overview
 
-1. **Acquire the resource** inside the object's constructor (`init`, `open`, `malloc`, `lock`).
-2. **Bind resource lifetime** to the object's scoped lifetime on the stack or within an enclosing owner.
-3. **Release the resource** automatically inside the object's destructor (`delete`, `close`, `free`, `unlock`).
+<Term id="raii" /> (**Resource Acquisition Is Initialization**) means tying a
+resource—like an open file, mutex lock, heap allocation, or network socket—to
+the lifetime of a local variable.
 
-Because C++ guarantees that stack-allocated objects are destroyed deterministically in reverse order of declaration when their enclosing scope exits — whether via normal return, `break`, `continue`, or an unhandled exception (stack unwinding) — RAII prevents resource leaks entirely.
+The rule is simple:
 
-## The Flaw of Manual Resource Cleanup
+1. **Acquire** the resource in the constructor.
+2. **Release** the resource in the destructor.
 
-In C or manual-cleanup models, every control-flow branch requires explicit release calls:
+Because C++ destroys local variables automatically when execution leaves their `{ ... }` scope, cleanup runs whether the function finishes normally, hits an early `return`, or exits via an exception. You cannot forget to clean up.
 
-```cpp
-// ANTI-PATTERN: Prone to leaks on early return or exception
-void processFileManual(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return;
+### Minimal C++20 Example: `FileGuard`
 
-    char *buf = new char[4096];
-
-    if (!validateHeader(fd)) {
-        // BUG: Forgot delete[] buf and close(fd) before early return!
-        return;
-    }
-
-    delete[] buf;
-    close(fd);
-}
-```
-
-## The RAII Solution: Scoped Encapsulation
-
-By wrapping resource handles in lightweight RAII structs, cleanup is guaranteed by the compiler:
+Wrapping `std::FILE*` in a small class guarantees `std::fclose` runs on every exit path:
 
 ```cpp
-#include <unistd.h>
-#include <fcntl.h>
-#include <utility>
-#include <stdexcept>
+#include <cstdio>
+#include <iostream>
 
-class FileDescriptor {
-private:
-    int fd;
-
+class FileGuard {
 public:
-    explicit FileDescriptor(int fd_ = -1) noexcept : fd(fd_) {}
+    FileGuard(const char *path, const char *mode) : file_(std::fopen(path, mode)) {}
 
-    ~FileDescriptor() noexcept {
-        if (fd >= 0) {
-            close(fd);
+    ~FileGuard() {
+        if (file_) {
+            std::fclose(file_);
         }
     }
 
-    // Non-copyable (Unique ownership)
-    FileDescriptor(const FileDescriptor &) = delete;
-    FileDescriptor &operator=(const FileDescriptor &) = delete;
+    // Prevent accidental copying of the raw handle
+    FileGuard(const FileGuard &) = delete;
+    FileGuard &operator=(const FileGuard &) = delete;
 
-    // Move-constructible
-    FileDescriptor(FileDescriptor &&other) noexcept : fd(other.fd) {
-        other.fd = -1;
+    std::FILE *get() const noexcept { return file_; }
+    explicit operator bool() const noexcept { return file_ != nullptr; }
+
+private:
+    std::FILE *file_;
+};
+
+int main() {
+    FileGuard log("app.log", "w");
+    if (!log) {
+        std::cerr << "Failed to open file\n";
+        return 1;
     }
 
-    // Move-assignable
-    FileDescriptor &operator=(FileDescriptor &&other) noexcept {
+    std::fputs("startup ok\n", log.get());
+    return 0; // ~FileGuard() runs here and calls std::fclose
+}
+```
+
+In practice, you rarely need to write your own wrapper from scratch: the standard library provides `std::unique_ptr` for heap memory (or custom deleters) and `std::lock_guard` / `std::scoped_lock` for mutexes.
+
+### Common Mistakes
+
+1. **Manual cleanup skipped on early `return`:** Calling `std::fopen`/`std::fclose` or `std::malloc`/`std::free` manually means every new early `return` or thrown exception needs its own cleanup call. Missing one leaks the resource.
+2. **Allowing copies on a handle wrapper:** If you omit `= delete` on the copy constructor and copy assignment operator, the compiler generates memberwise copies. Two objects then own the same raw pointer or `FILE*`, and both destructors try to release it—causing a double-free or double-close, which is <Term id="ub" />.
+
+---
+
+## Layer 2: Systems Internals
+
+### Construction and Destruction Order
+
+Local objects with automatic storage duration are constructed in the order their declarations execute and destroyed in **exact reverse order**:
+
+```cpp
+#include <iostream>
+
+struct Step {
+    const char *name;
+    explicit Step(const char *n) : name(n) { std::cout << "acquire " << name << '\n'; }
+    ~Step() { std::cout << "release " << name << '\n'; }
+};
+
+int main() {
+    Step a("first");
+    Step b("second");
+}
+// Output:
+// acquire first
+// acquire second
+// release second
+// release first
+```
+
+For class subobjects, non-static data members are constructed in declaration order (regardless of the member initializer list order) and destroyed in reverse declaration order after the class destructor body finishes. This matters when one resource depends on another (for example, a buffer acquired after a connection handle is released before the connection closes).
+
+### Stack Unwinding on Exceptions
+
+When an exception is thrown and propagates out of a block, the C++ runtime performs **stack unwinding**: it walks backward through active stack frames until it finds a matching `catch` handler, invoking the destructor of every completely constructed automatic object along the way.
+
+- If a constructor throws before completing, that object's destructor does not run, because the object never finished construction. Any base classes or member subobjects that already finished constructing are still destroyed.
+- If an exception is never caught anywhere (including leaving `main`), whether stack unwinding happens before `std::terminate()` is **implementation-defined**.
+
+### `noexcept` Destructors
+
+Since C++11, all destructors are **implicitly `noexcept`** (unless a member or base has a potentially-throwing destructor or you explicitly mark it `noexcept(false)`).
+
+Throwing out of a destructor crashes the process via `std::terminate()` for two reasons:
+
+1. Because the destructor is `noexcept`, any exception escaping it violates `noexcept` and immediately calls `std::terminate()`.
+2. Even with `noexcept(false)`, if the destructor is running during stack unwinding for an existing exception, throwing a second exception leaves two active exceptions in flight; C++ cannot propagate both and immediately calls `std::terminate()`.
+
+<Aside type="caution" title="Never Throw from Destructors">
+  Handle or log cleanup failures inside the destructor instead of throwing. If
+  callers must inspect a close error (such as flushing buffered I/O via
+  `std::fclose`), expose an explicit `close()` method that returns an error code
+  and keep the destructor as a `noexcept` fallback.
+</Aside>
+
+### Move Semantics for RAII Handles (`std::exchange`)
+
+Deleting copy operations protects unique ownership, but often you still want to return an RAII handle from a factory function or store it in a `std::vector`. Implement `noexcept` move operations using `std::exchange` from `<utility>`:
+
+```cpp
+#include <cstdio>
+#include <utility>
+
+class FileGuard {
+public:
+    explicit FileGuard(std::FILE *file = nullptr) noexcept : file_(file) {}
+
+    ~FileGuard() {
+        if (file_) {
+            std::fclose(file_);
+        }
+    }
+
+    FileGuard(const FileGuard &) = delete;
+    FileGuard &operator=(const FileGuard &) = delete;
+
+    // Transfer ownership and null out the source handle
+    FileGuard(FileGuard &&other) noexcept
+        : file_(std::exchange(other.file_, nullptr)) {}
+
+    FileGuard &operator=(FileGuard &&other) noexcept {
         if (this != &other) {
-            if (fd >= 0) close(fd);
-            fd = other.fd;
-            other.fd = -1;
+            if (file_) {
+                std::fclose(file_);
+            }
+            file_ = std::exchange(other.file_, nullptr);
         }
         return *this;
     }
 
-    int get() const noexcept { return fd; }
-    bool isValid() const noexcept { return fd >= 0; }
+    std::FILE *get() const noexcept { return file_; }
+
+private:
+    std::FILE *file_;
 };
 ```
 
-With `FileDescriptor` in place:
-
-```cpp
-void processFile(const char *path) {
-    FileDescriptor file(open(path, O_RDONLY));
-    if (!file.isValid()) return;
-
-    // Even if an exception is thrown or an early return occurs,
-    // the FileDescriptor destructor runs unconditionally.
-}
-```
-
-## Standard Library RAII Primitives
-
-Modern C++ provides production-tested RAII wrappers for common system tasks:
-
-### 1. `std::unique_ptr` with Custom Deleters
-
-`std::unique_ptr` manages single-owner heap resources with zero runtime overhead over a raw pointer:
-
-```cpp
-#include <memory>
-#include <cstdio>
-
-struct FileCloser {
-    void operator()(FILE *fp) const noexcept {
-        if (fp) fclose(fp);
-    }
-};
-
-using UniqueFile = std::unique_ptr<FILE, FileCloser>;
-
-void writeLog(const char *msg) {
-    UniqueFile file(fopen("/tmp/audit.log", "a"));
-    if (file) {
-        fputs(msg, file.get());
-    } // fclose automatically invoked here
-}
-```
-
-### 2. `std::lock_guard` and `std::scoped_lock`
-
-Mutex locking must strictly follow RAII to avoid deadlocks:
-
-```cpp
-#include <mutex>
-
-std::mutex stateMutex;
-int sharedCounter = 0;
-
-void incrementCounter() {
-    // Locks stateMutex upon construction; unlocks upon scope exit
-    std::lock_guard<std::mutex> lock(stateMutex);
-    sharedCounter++;
-}
-```
-
-## Exception Safety Levels
-
-RAII is the bedrock of C++ exception safety guarantees:
-
-| Guarantee                 | Invariant Behavior                                                                                               |
-| :------------------------ | :--------------------------------------------------------------------------------------------------------------- |
-| **No-throw (`noexcept`)** | Operations are guaranteed to succeed without throwing. Essential for destructors, move operations, and swap.     |
-| **Strong Guarantee**      | Commit-or-rollback semantics. If an operation throws, program state remains exactly as it was before invocation. |
-| **Basic Guarantee**       | No memory or resource leaks. Invariants are preserved, though state may differ from pre-call state.              |
-| **No Guarantee**          | Leaks or corrupted state occur if an exception is raised. Unacceptable in systems code.                          |
-
-:::caution[Destructors Must Never Throw (`noexcept`)]
-In C++11 and later, all destructors are implicitly `noexcept`. If a destructor throws during stack unwinding (when an exception is already in flight), `std::terminate` is immediately called, crashing the process without clean shutdown. Always swallow or log errors within destructors.
-:::
+`std::exchange(other.file_, nullptr)` returns `other.file_` while overwriting it with `nullptr` in one step. Setting the moved-from handle to a valid empty state (`nullptr`, or `-1` for a POSIX file descriptor) guarantees its destructor is a safe no-op when the source object leaves scope. Marking both move operations `noexcept` lets containers like `std::vector` move elements during reallocation instead of failing to compile when copying is deleted.
 
 ## Continue learning
 
-- [Smart Pointers in C++](/cpp/fundamentals/smart-pointers/) — use standard ownership types built on RAII.
-- [Classes in C++](/cpp/fundamentals/classes/) — connect object construction and destruction to class design.
-- [Threads and Mutexes in C++](/cpp/concurrency/threads/) — apply scoped ownership to synchronization.
+- [Smart Pointers in C++](/cpp/fundamentals/unique-ptr/) — standard RAII wrappers for exclusive and shared ownership.
+- [Classes in C++](/cpp/fundamentals/classes/) — member initialization order, constructors, and special member functions.
+- [Threads and Mutexes in C++](/cpp/concurrency/threads/) — scope-bound locking with `std::lock_guard` and `std::scoped_lock`.

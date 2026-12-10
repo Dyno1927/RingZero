@@ -1,110 +1,133 @@
 ---
-title: Moving from C to C++
-description: Namespaces, references, function overloading, name mangling, and type-safe nullptr in C++.
+title: "Moving from C to C++"
+description: "Plain-English guide to references, namespaces, auto, constexpr, nullptr, and C++ casts, followed by memory and ABI details."
 ---
 
-C++ began as "C with Classes" and maintains broad backwards compatibility with C, but modern C++ (C++17, C++20) represents a distinct systems language. It retains C's hardware efficiency and zero-cost abstraction philosophy ("what you don't use, you don't pay for") while adding type-safety features that eliminate whole categories of C bugs.
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
 
-## Namespaces & Symbol Scope
+## Layer 1: Plain-English Overview
 
-C relies on manual prefixing (e.g., `curl_easy_init`, `git_commit_create`) to avoid global symbol collisions. C++ provides native **namespaces**:
+C++ keeps C's memory model and zero-overhead philosophy while replacing common C footguns (manual symbol prefixes, `NULL` integers, unchecked casts, and macro constants) with compile-time checked constructs.
+
+### What Changes from C
+
+- **References (`T&`) vs. Pointers (`T*`)**: A pointer holds an address and can be `nullptr` or reassigned. A reference is an alias bound once to an existing object—no null state in valid code, no rebinding, and member access uses `.` instead of `->`. Use `const T&` to pass large structs without copying or mutating them.
+- **Namespaces**: Replace C prefixing (`net_socket_connect`) with scoped names (`Net::connect`) to prevent global symbol collisions.
+- **`nullptr` vs. `NULL`**: In C++, `NULL` is an integer constant (`0` or `0L`), not `(void*)0`. `nullptr` (`std::nullptr_t`) converts to any pointer type and never converts to an integer.
+- **`auto`**: Deduces a variable's type from its initializer at compile time with zero runtime cost. Use `const auto&` to avoid accidental copies.
+- **`constexpr`**: Evaluates variables and eligible functions at compile time when given constant inputs, replacing `#define` macros and `enum` hacks with typed constants.
+
+### Minimal C++20 Example
 
 ```cpp
-namespace Net {
-    struct Socket {
-        int fd;
-    };
+#include <cstdint>
+#include <iostream>
 
-    void connect(Socket &s, const char *ip);
+namespace Math {
+    constexpr std::uint32_t square(std::uint32_t x) {
+        return x * x;
+    }
 }
 
-// Invocation
-Net::Socket sock{3};
-Net::connect(sock, "127.0.0.1");
+void addBonus(int &score, const int &bonus) {
+    score += bonus;
+}
+
+int main() {
+    constexpr auto base = Math::square(4); // Evaluated at compile time (std::uint32_t)
+    auto total = static_cast<int>(base);     // Deduced as int
+
+    int bonus = 10;
+    addBonus(total, bonus);
+
+    std::cout << "Total: " << total << '\n'; // Prints 26
+    return 0;
+}
 ```
 
-## References vs. Pointers
+### Common Beginner Mistakes
 
-A **reference** (`T &`) is an alias for an existing object. At the assembly level, compilers implement references as pointers under the hood, but with strict language-level invariants:
+<Aside
+  type="caution"
+  title="Watch out for dangling references and NULL overloads"
+>
+  1. **Dangling references**: Never return a reference (`int&`) to a local stack
+  variable. Once the function returns, that stack frame is gone, and using the
+  returned reference is <Term id="ub" />. 2. **`NULL` overload ambiguity**:
+  Calling `logValue(NULL)` when both `logValue(int)` and `logValue(const char*)`
+  exist either silently calls the `int` overload (when `NULL` is `0`) or fails
+  to compile as ambiguous (when `NULL` is `0L`). Always pass `nullptr`.
+</Aside>
 
 ```cpp
-int original = 100;
-int &ref = original; // 'ref' is an alias for 'original'
+// BAD: Dangling reference (UB on use)
+const int &badRef() {
+    int local = 42;
+    return local;
+}
 
-ref = 200; // 'original' is now 200
+// BAD: NULL selects int overload instead of pointer overload
+void dispatch(int code);
+void dispatch(const char *msg);
+// dispatch(NULL);    // Calls dispatch(int) or fails as ambiguous
+// dispatch(nullptr); // Unambiguously calls dispatch(const char *)
 ```
 
-| Property        | Pointers (`T *`)                                  | References (`T &`)                                                    |
-| :-------------- | :------------------------------------------------ | :-------------------------------------------------------------------- |
-| **Nullability** | Can be `nullptr` (must validate before use)       | Cannot be null (assumed to bind to a valid object)                    |
-| **Re-binding**  | Can be reassigned to point to a different address | Cannot be re-bound; once initialized, assignments mutate the referent |
-| **Syntax**      | Requires explicit indirection (`*p`, `->`)        | Uses clean direct member access (`.`)                                 |
+---
 
-### Pass-by-Reference & `const &`
+## Layer 2: Systems Internals
 
-To avoid copying large structures while preventing accidental mutations, pass by `const` reference:
+### How References Compile
+
+At the machine and <Term id="abi" /> level, a reference is not a distinct hardware primitive—it compiles identically to a non-null `T* const` (a constant pointer whose target address cannot change):
+
+- **Calling convention**: Passing `T&` or `const T&` places the object's address into the exact same argument register (e.g., `rdi` on x86-64 System V) or stack slot as `T*`. There is zero extra indirection beyond dereferencing a pointer.
+- **Compiler optimizations**: Because valid C++ guarantees a reference cannot be null or rebound, optimizers often propagate the referent directly into registers and eliminate the pointer storage altogether when inlined.
+- **Language differences from `T* const`**: References are not objects (`sizeof(T&)` returns `sizeof(T)`), cannot be stored in arrays, and taking `&ref` yields the address of the bound object. Forming a null reference via `*(T*)nullptr` is <Term id="ub" />.
+
+### C++ Casts vs. C-Style Casts & Strict Aliasing
+
+A C-style cast `(T)expr` tries `const_cast`, `static_cast`, `static_cast` + `const_cast`, `reinterpret_cast`, and `reinterpret_cast` + `const_cast` in order, silently picking dangerous conversions if safer ones fail. Explicit C++ casts restrict intent:
+
+| Cast                     | Purpose                                                                       | Safety / <Term id="ub" /> Notes                                                |
+| :----------------------- | :---------------------------------------------------------------------------- | :----------------------------------------------------------------------------- |
+| `static_cast<T>(x)`      | Value conversions, `void*` to `T*`, known hierarchy casts                     | Compile-time type checked; bad downcast is <Term id="ub" />                    |
+| `const_cast<T>(x)`       | Add or strip `const` / `volatile`                                             | Mutating an originally `const` object is <Term id="ub" />                      |
+| `reinterpret_cast<T>(x)` | Bit/pointer reinterpretation (e.g., `T*` to `std::uintptr_t` or `std::byte*`) | Dereferencing as an unrelated type violates strict aliasing (<Term id="ub" />) |
+
+Under C++'s **strict aliasing rule**, reading or writing an object through a pointer or reference of an unrelated type is <Term id="ub" /> (exceptions include `char`, `unsigned char`, and `std::byte` for raw byte inspection). For safe type-punning of bits in C++20, use `std::bit_cast` (`<bit>`) instead of pointer casts.
 
 ```cpp
-struct Matrix4x4 {
-    float data[16];
-};
+#include <bit>
+#include <cstdint>
 
-// Zero copy overhead + compile-time immutability enforcement
-void render(const Matrix4x4 &mat);
+float f = 1.0f;
+
+// UB: Violates strict aliasing
+// std::uint32_t bad = *reinterpret_cast<std::uint32_t *>(&f);
+
+// Well-defined in C++20
+auto bits = std::bit_cast<std::uint32_t>(f);
 ```
 
-## Function Overloading & Name Mangling
+### `extern "C"` Linkage and Name Mangling
 
-C++ allows multiple functions to share the exact same name as long as their parameter signatures differ:
+To support function overloading and namespaces, C++ compilers encode scope and parameter types into linker symbol names (**name mangling**). Exact mangled names depend on the platform <Term id="abi" /> (for example, under the Itanium C++ ABI):
 
-```cpp
-void logMessage(int code);
-void logMessage(const char *msg);
-void logMessage(double duration);
-```
+- `void logMessage(int)` → `_Z10logMessagei`
+- `void logMessage(const char *)` → `_Z10logMessagePKc`
 
-### Why `extern "C"` is Mandatory
-
-To distinguish overloaded functions, the C++ compiler modifies symbol names in the object file (`.o`) by encoding parameter types into the symbol name — a process called **Name Mangling**:
-
-- `logMessage(int)` becomes `_Z10logMessagei`
-- `logMessage(const char*)` becomes `_Z10logMessagePKc`
-
-Because standard C compilers do not mangle symbol names, attempting to link a C function from C++ causes linker errors (`undefined reference`) unless wrapped in `extern "C"`:
+C compilers emit unmangled symbol names (`logMessage`). Linking C object files with C++ without telling the C++ compiler produces `undefined reference` linker errors. Wrapping C declarations in `extern "C"` disables name mangling and applies C linkage conventions across the <Term id="abi" /> boundary:
 
 ```cpp
-// Informs C++ compiler to use un-mangled C linkage convention
 extern "C" {
-    #include "legacy_c_header.h"
-    void c_function(int x);
+    #include "c_driver.h"
+    void driverInit(int irq);
 }
 ```
 
-## Type-Safe `nullptr` vs. `NULL`
-
-In C, `NULL` is defined as `((void*)0)` or bare `0`. In C++, implicit conversions from `void*` to other pointer types are disallowed. Consequently, C++ historically defined `NULL` as the integer literal `0`, creating ambiguity in overloaded functions:
-
-```cpp
-void handle(int x);
-void handle(char *ptr);
-
-handle(NULL); // AMBIGUOUS: Calls handle(int) because NULL is integer 0!
-```
-
-C++11 introduced `nullptr`, a literal of type `std::nullptr_t`. It can convert to any pointer type, but **never to an integral type**:
-
-```cpp
-handle(nullptr); // Unambiguously calls handle(char *ptr)
-```
-
-## Type Deduction: `auto`
-
-The `auto` keyword instructs the compiler to deduce a variable's type at compile time from its initializer:
-
-```cpp
-auto x = 42;             // int
-auto pi = 3.14159;       // double
-const auto *ptr = &x;    // const int *
-```
-
-`auto` incurs zero runtime overhead — type deduction occurs entirely during compilation.
+<Aside type="note">
+  Functions declared with `extern "C"` share unmangled symbol names and
+  therefore cannot be overloaded.
+</Aside>

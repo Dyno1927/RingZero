@@ -26,8 +26,8 @@ Ring 0 is a static technical documentation platform focused on C and C++ systems
 - [Moving from C to C++](/cpp/fundamentals/c-to-cpp/): Namespaces, references, overloads, and `nullptr`.
 - [Classes and Objects](/cpp/fundamentals/classes/): Object layout, construction, and special member functions.
 - [RAII and Lifetimes](/cpp/fundamentals/raii/): Resource ownership, deterministic destruction, and exception safety.
-- [Smart Pointers](/cpp/fundamentals/smart-pointers/): Exclusive and shared ownership with standard smart pointers.
-- [Templates and Metaprogramming](/cpp/fundamentals/templates/): Generic programming, type traits, and C++20 concepts.
+- [Smart Pointers](/cpp/fundamentals/unique-ptr/): Exclusive and shared ownership with standard smart pointers.
+- [Templates and Metaprogramming](/cpp/fundamentals/templates-basics/): Generic programming, type traits, and C++20 concepts.
 - [Threads and Mutexes](/cpp/concurrency/threads/): Thread lifecycles, synchronization, and data races.
 - [Atomics and Memory Models](/cpp/concurrency/atomics/): Atomic operations and memory ordering.
 

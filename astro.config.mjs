@@ -153,12 +153,20 @@ export default defineConfig({
                 },
                 { label: "RAII & Lifetimes", slug: "cpp/fundamentals/raii" },
                 {
-                  label: "Smart Pointers",
-                  slug: "cpp/fundamentals/smart-pointers",
+                  label: "std::unique_ptr & Exclusive Ownership",
+                  slug: "cpp/fundamentals/unique-ptr",
                 },
                 {
-                  label: "Templates & Metaprogramming",
-                  slug: "cpp/fundamentals/templates",
+                  label: "std::shared_ptr & std::weak_ptr",
+                  slug: "cpp/fundamentals/shared-and-weak-ptr",
+                },
+                {
+                  label: "Templates: Basics & Instantiation",
+                  slug: "cpp/fundamentals/templates-basics",
+                },
+                {
+                  label: "Templates: Variadics & Metaprogramming",
+                  slug: "cpp/fundamentals/templates-metaprogramming",
                 },
                 {
                   label: "Polymorphism & Virtual Dispatch",

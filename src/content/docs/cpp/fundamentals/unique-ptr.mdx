@@ -1,0 +1,103 @@
+---
+title: "std::unique_ptr & Exclusive Ownership"
+description: "Plain-English guide to std::unique_ptr, std::make_unique, move-only ownership, custom deleters, and zero-overhead internals."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+`std::unique_ptr<T>` is a smart pointer that **owns** a single heap-allocated object and automatically deletes it when the `unique_ptr` goes out of scope.
+
+Think of it like a physical key to a locker:
+
+- **One owner at a time:** You cannot copy a `unique_ptr` (there is only one key).
+- **Transferable:** You can hand the key to someone else using `std::move`. Once you move it, your old `unique_ptr` becomes `nullptr`.
+- **Automatic cleanup:** Whoever holds the key when it goes out of scope automatically frees the memory (<Term id="raii" />).
+
+### Minimal Runnable Example
+
+```cpp
+#include <iostream>
+#include <memory>
+
+struct Packet {
+    int id;
+    ~Packet() { std::cout << "Packet " << id << " freed\n"; }
+};
+
+void process(std::unique_ptr<Packet> pkt) {
+    std::cout << "Processing packet " << pkt->id << '\n';
+} // pkt goes out of scope here -> ~Packet() runs
+
+int main() {
+    auto p = std::make_unique<Packet>(42);
+    process(std::move(p)); // ownership transferred
+
+    if (!p) {
+        std::cout << "p is now nullptr\n";
+    }
+}
+```
+
+**Output:**
+
+```text
+Processing packet 42
+Packet 42 freed
+p is now nullptr
+```
+
+### Common Beginner Mistakes
+
+1. **Using a `unique_ptr` after `std::move`:** Dereferencing `p` after `std::move(p)` is <Term id="ub" /> (null pointer dereference).
+2. **Using raw `new` instead of `std::make_unique`:** Prefer `std::make_unique<T>(args...)`. It is shorter, exception-safe, and keeps `new`/`delete` out of application code.
+3. **Using `std::unique_ptr<T[]>` for dynamic arrays:** For resizable or sized buffers, `std::vector<T>` is almost always better because it tracks `.size()`.
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+### Zero Runtime Overhead
+
+With the default deleter (`std::default_delete<T>`), `std::unique_ptr<T>` has **the exact same size and speed as a raw pointer** (`8` bytes on 64-bit systems):
+
+```text
+std::unique_ptr<T> (default deleter):
+┌─────────────────────────┐
+│ T* ptr (8 bytes)        │  sizeof == sizeof(T*) == 8 bytes
+└─────────────────────────┘
+```
+
+There is no reference count, no control block, and no extra heap allocation.
+
+### Custom Deleters for C APIs
+
+In systems code, you often wrap C resources (`FILE*`, `malloc` buffers, OS handles) with a custom deleter:
+
+```cpp
+#include <cstdio>
+#include <memory>
+
+struct FileCloser {
+    void operator()(std::FILE* f) const noexcept {
+        if (f) std::fclose(f);
+    }
+};
+
+using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
+
+int main() {
+    UniqueFile file(std::fopen("data.bin", "rb"));
+    if (!file) return 1;
+    // Automatically calls std::fclose(file.get()) on scope exit
+}
+```
+
+<Aside type="note">
+  **Stateless vs. Stateful Deleters:** An empty functor struct like `FileCloser`
+  uses Empty Base Optimization (EBO), so `sizeof(UniqueFile)` stays **8 bytes**.
+  Passing a function pointer `void(*)(FILE*)` stores the pointer inside
+  `unique_ptr`, growing it to **16 bytes**.
+</Aside>

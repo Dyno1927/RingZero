@@ -1,140 +1,259 @@
 ---
-title: Classes in C++
-description: Object memory layout, construction lifecycle, special member functions, and the Rule of Five in C++.
+title: "Classes & Objects"
+description: "Step-by-step guide to C++ classes, constructors, Rule of 0/3/5, const methods, and object memory layout."
 ---
 
-In C++, a `class` defines a user-defined type encapsulating state (member variables) and behavior (member functions). At the memory level, a class without virtual functions has the exact same memory layout and alignment rules as an equivalent C `struct`.
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
 
-The fundamental difference between `class` and `struct` in C++ is default visibility:
+A **class** bundles data members and member functions into a single type that enforces invariants over its state. An **object** is a concrete instance of that type residing in stack, static, or heap storage.
 
-- `class` members and base classes default to `private`.
-- `struct` members and base classes default to `public`.
+---
 
-## Object Memory Layout & the `this` Pointer
+## Layer 1: Fundamentals
 
-Non-static member functions do not occupy space inside individual object instances. When an object invokes a member function, the compiler implicitly passes a pointer to the calling instance (the `this` pointer), typically via the first argument register (e.g., `RDI` in the x86-64 System V ABI):
+### `struct` vs `class` & Access Specifiers
+
+In C++, `struct` and `class` define the exact same kind of type. The **only** language difference is default visibility:
+
+- `struct`: members and base classes default to `public`.
+- `class`: members and base classes default to `private`.
+
+Use `public` for the stable interface callers depend on and `private` for internal state whose invariants the class must protect.
 
 ```cpp
-class Vector2D {
+struct Point {
+    int x; // public by default
+    int y;
+};
+
+class Counter {
+    int value_ = 0; // private by default
+
+public:
+    void increment() { ++value_; }
+    int value() const { return value_; }
+};
+```
+
+### Constructors, Initializer Lists, & Destructors
+
+A **constructor** initializes a new object before any user code can observe it. A **destructor** (`~ClassName()`) runs automatically when the object's lifetime ends, releasing acquired resources.
+
+Always prefer a **member initializer list** (`: member(arg)`) over assignment inside the constructor body:
+
+- Initializer list members are constructed once directly with their initial values.
+- Assigning in the constructor body default-constructs each member first and then overwrites it.
+- `const` members, reference members, and types without a default constructor **must** be initialized in the initializer list.
+
+### The `this` Pointer & `const` Member Functions
+
+Every non-static member function receives an implicit pointer named `this` pointing to the object it was called on:
+
+- Inside `void foo()`, `this` has type `ClassName* const`.
+- Inside `void foo() const`, `this` has type `const ClassName* const`.
+
+Marking a method `const` promises not to modify non-`mutable` members and allows the method to be called on `const` objects and `const T&` parameters.
+
+### Minimal Runnable C++20 Example (`Buffer`)
+
+```cpp
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+
+class Buffer {
+public:
+    explicit Buffer(std::size_t size)
+        : size_(size), data_(size ? new std::uint8_t[size]() : nullptr) {}
+
+    ~Buffer() {
+        delete[] data_; // Safe no-op when data_ is nullptr
+    }
+
+    // Prevent shallow copies that would double-free data_ (see Rule of 5 below)
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+
+    std::size_t size() const { return this->size_; }
+    std::uint8_t* data() { return data_; }
+    const std::uint8_t* data() const { return data_; }
+
 private:
-    float x; // 4 bytes (offset 0)
-    float y; // 4 bytes (offset 4)
-
-public:
-    Vector2D(float x_, float y_) : x(x_), y(y_) {}
-
-    float magnitudeSquared() const {
-        // Under the hood: float Vector2D_magnitudeSquared(const Vector2D *this);
-        return this->x * this->x + this->y * this->y;
-    }
+    std::size_t size_;
+    std::uint8_t* data_;
 };
 
-static_assert(sizeof(Vector2D) == 8, "Vector2D must be exactly 8 bytes");
-```
-
-## Member Initialization Order
-
-In a constructor initialization list, members are initialized **in the order they are declared in the class definition**, not in the order written in the constructor initializer list:
-
-```cpp
-class BufferManager {
-    size_t capacity;
-    char *buffer;
-
-public:
-    // GOTCHA: 'capacity' is declared first, so it initializes first.
-    // If the declaration order were inverted, 'buffer' would be allocated
-    // using uninitialized 'capacity' garbage!
-    BufferManager(size_t cap)
-        : capacity(cap), buffer(new char[capacity]) {}
-
-    ~BufferManager() {
-        delete[] buffer;
-    }
-};
-```
-
-Compilers emit warnings (`-Wreorder` in GCC/Clang) when the initialization list order diverges from the declaration order.
-
-## `explicit` Constructors and Implicit Conversions
-
-Single-argument constructors (or multi-argument constructors where all but one argument have defaults) act as implicit converting constructors unless marked `explicit`:
-
-```cpp
-class SocketDescriptor {
-    int fd;
-public:
-    explicit SocketDescriptor(int fd_) : fd(fd_) {}
-    int get() const { return fd; }
-};
-
-void sendData(SocketDescriptor s);
+void printSize(const Buffer& buf) {
+    std::cout << "Buffer bytes: " << buf.size() << '\n';
+}
 
 int main() {
-    // sendData(42); // COMPILE ERROR: prevents accidentally passing raw integers
-    sendData(SocketDescriptor(42)); // Explicit and intentional
-}
+    Buffer buf(64);
+    buf.data()[0] = 0xAA;
+    printSize(buf);
+    return 0;
+} // ~Buffer() runs automatically here
 ```
 
-## Special Member Functions & Rule of Zero / Three / Five
+### Common Beginner Mistakes
 
-A class that manages a raw system resource (memory, file descriptors, synchronization handles) must explicitly govern its lifetime via the **Rule of Five**:
+<Aside type="caution" title="Three classic class bugs">
+  1. **Forgetting initializer lists**: Writing `size_ = size;` inside `{ ... }` instead of `: size_(size)` wastes work on default initialization and fails to compile for `const` or reference members.
+  2. **Missing `const` on getters**: If `size()` is not marked `const`, calling `buf.size()` inside `void printSize(const Buffer& buf)` fails to compile.
+  3. **Omitting `explicit` on single-argument constructors**: Without `explicit`, `Buffer(std::size_t)` allows accidental implicit conversions such as `printSize(64);`.
+</Aside>
 
-1. **Destructor**: Releases the acquired resource.
-2. **Copy Constructor**: Performs a deep copy of the resource.
-3. **Copy Assignment**: Safely copies into an existing instance.
-4. **Move Constructor**: Transfers resource ownership without copying.
-5. **Move Assignment**: Transfers ownership and cleans up the overwritten resource.
+---
+
+## Layer 2: Systems Internals
+
+### Rule of 0, Rule of 3, & Rule of 5
+
+C++ defines five special member functions that govern copying, moving, and destruction:
+
+1. Destructor (`~T()`)
+2. Copy constructor (`T(const T&)`)
+3. Copy assignment operator (`T& operator=(const T&)`)
+4. Move constructor (`T(T&&) noexcept`)
+5. Move assignment operator (`T& operator=(T&&) noexcept`)
+
+| Rule          | When to Apply                           | Requirement                                                                                      |
+| :------------ | :-------------------------------------- | :----------------------------------------------------------------------------------------------- |
+| **Rule of 0** | Class manages no raw resources directly | Use RAII members (`std::unique_ptr`, `std::vector`) and write **none** of the 5 special members. |
+| **Rule of 3** | Pre-C++11 or non-movable resource owner | If you define any of destructor, copy ctor, or copy assign, define **all three**.                |
+| **Rule of 5** | Movable manual resource owner           | Define all **five** so ownership transfers without deep copies.                                  |
+
+<Aside type="danger" title="Missing copy/move definitions cause double-free UB">
+  If a class owns a raw pointer and defines a custom destructor without
+  disabling or defining copy operations, the compiler still generates a
+  memberwise shallow copy. Copying the object yields two owners for one
+  allocation; destroying both triggers a double-free, which is <Term id="ub" />.
+</Aside>
+
+Key compiler generation rules:
+
+- Declaring any destructor **suppresses implicit generation of move operations** (code silently falls back to copying).
+- Declaring a move constructor or move assignment operator **implicitly deletes copy operations** unless explicitly declared or `= default`ed.
+- Mark move operations `noexcept` so containers like `std::vector` move elements instead of copying during reallocation.
 
 ```cpp
-#include <utility>
+#include <algorithm>
 #include <cstddef>
-#include <cstring>
+#include <cstdint>
+#include <utility>
 
-class DynamicString {
-private:
-    char *data;
-    size_t length;
-
+class MovableBuffer {
 public:
-    // 1. Constructor
-    explicit DynamicString(const char *str = "")
-        : length(strlen(str)), data(new char[length + 1]) {
-        memcpy(data, str, length + 1);
+    explicit MovableBuffer(std::size_t size = 0)
+        : size_(size), data_(size ? new std::uint8_t[size]() : nullptr) {}
+
+    ~MovableBuffer() { delete[] data_; }
+
+    MovableBuffer(const MovableBuffer& other)
+        : size_(other.size_),
+          data_(other.size_ ? new std::uint8_t[other.size_] : nullptr) {
+        if (size_ > 0) {
+            std::copy_n(other.data_, size_, data_);
+        }
     }
 
-    // 2. Destructor
-    ~DynamicString() noexcept {
-        delete[] data;
-    }
-
-    // 3. Copy Constructor (Deep Copy)
-    DynamicString(const DynamicString &other)
-        : length(other.length), data(new char[other.length + 1]) {
-        memcpy(data, other.data, length + 1);
-    }
-
-    // 4. Copy Assignment (Copy-and-Swap idiom)
-    DynamicString &operator=(DynamicString other) noexcept {
-        swap(*this, other);
+    MovableBuffer& operator=(const MovableBuffer& other) {
+        if (this == &other) return *this;
+        MovableBuffer tmp(other);
+        std::swap(size_, tmp.size_);
+        std::swap(data_, tmp.data_);
         return *this;
     }
 
-    // 5. Move Constructor (Resource Transfer)
-    DynamicString(DynamicString &&other) noexcept
-        : data(other.data), length(other.length) {
-        other.data = nullptr;
-        other.length = 0;
+    MovableBuffer(MovableBuffer&& other) noexcept
+        : size_(std::exchange(other.size_, 0)),
+          data_(std::exchange(other.data_, nullptr)) {}
+
+    MovableBuffer& operator=(MovableBuffer&& other) noexcept {
+        if (this == &other) return *this;
+        delete[] data_;
+        size_ = std::exchange(other.size_, 0);
+        data_ = std::exchange(other.data_, nullptr);
+        return *this;
     }
 
-    friend void swap(DynamicString &first, DynamicString &second) noexcept {
-        using std::swap;
-        swap(first.data, second.data);
-        swap(first.length, second.length);
-    }
+    std::size_t size() const noexcept { return size_; }
+
+private:
+    std::size_t size_;
+    std::uint8_t* data_;
 };
 ```
 
-### The Rule of Zero
+### Object Memory Layout, Alignment, & Padding
 
-When a class relies strictly on standard RAII wrappers (`std::unique_ptr`, `std::vector`, `std::string`) rather than managing raw pointers directly, it should declare **none** of the five special member functions. The compiler-generated defaults will correctly handle resource ownership.
+Non-static data members within the same access-control block (`public` or `private`) are laid out sequentially in declaration order. Across different access blocks, relative order is implementation-defined unless the type is **standard-layout** (which guarantees declaration order for all members).
+
+Each member must sit at a byte offset divisible by its `alignof(T)`. The compiler inserts **internal padding** between misaligned fields and **trailing padding** at the end so `sizeof(T)` is a multiple of `alignof(T)`. Exact padding and alignment rules are governed by the platform <Term id="abi" /> (such as the Itanium C++ ABI on Linux x86-64).
+
+```cpp
+#include <cstdint>
+
+struct UnalignedPacket {
+    std::uint8_t flags;  // offset 0 (1 byte) + 7 bytes padding
+    std::uint64_t seq;   // offset 8 (8 bytes)
+    std::uint16_t port;  // offset 16 (2 bytes) + 6 bytes trailing padding
+};                       // sizeof == 24, alignof == 8
+
+struct PackedPacket {
+    std::uint64_t seq;   // offset 0 (8 bytes)
+    std::uint16_t port;  // offset 8 (2 bytes)
+    std::uint8_t flags;  // offset 10 (1 byte) + 5 bytes trailing padding
+};                       // sizeof == 16, alignof == 8
+```
+
+```text
+UnalignedPacket (24 bytes):
+┌───────┬───────────────────────────┬───────────────┬────────────┬───────────────────────┐
+│ flags │         7B padding        │      seq      │    port    │      6B padding       │
+│  0..0 │           1..7            │     8..15     │   16..17   │        18..23         │
+└───────┴───────────────────────────┴───────────────┴────────────┴───────────────────────┘
+
+PackedPacket (16 bytes, ordered largest-alignment first):
+┌───────────────┬────────────┬───────┬───────────────────────────────────────────────────┐
+│      seq      │    port    │ flags │                    5B padding                     │
+│     0..7      │    8..9    │ 10..10│                      11..15                       │
+└───────────────┴────────────┴───────┴───────────────────────────────────────────────────┘
+```
+
+<Aside type="note" title="offsetof restrictions">
+  The `offsetof(Type, member)` macro from `<cstddef>` is only guaranteed for **standard-layout** types; applying it to non-standard-layout classes (e.g., types with virtual functions or mixed access specifiers) is conditionally-supported or <Term id="ub" />.
+</Aside>
+
+### Empty Base Optimization (EBO) & `[[no_unique_address]]`
+
+C++ forbids zero-sized complete objects (`sizeof(Empty) >= 1`, typically `1` byte) so adjacent elements in an array have distinct addresses.
+
+- **Empty Base Optimization (EBO)**: Inheriting from an empty class (such as a stateless allocator or deleter) allows the compiler to allocate 0 bytes for the base subobject inside the derived layout.
+- **`[[no_unique_address]]` (C++20)**: Achieves the same zero-overhead layout for an empty **data member** without inheritance.
+
+```cpp
+struct Empty {}; // sizeof(Empty) == 1
+
+struct PaddedHolder {
+    Empty tag;   // 1 byte + 3 bytes padding
+    int value;   // 4 bytes -> sizeof == 8
+};
+
+struct EboHolder : private Empty {
+    int value;   // 4 bytes -> sizeof == 4 under EBO
+};
+
+struct CompactHolder {
+    [[no_unique_address]] Empty tag; // 0 bytes when overlapped
+    int value;                       // 4 bytes -> sizeof == 4
+};
+```
+
+<Aside type="note" title="MSVC attribute compatibility">
+  Under the Itanium <Term id="abi" /> (GCC/Clang), `[[no_unique_address]]`
+  elides empty members as shown. On MSVC, standard `[[no_unique_address]]` is
+  ignored for ABI backwards compatibility unless the vendor extension
+  `[[msvc::no_unique_address]]` is used.
+</Aside>
