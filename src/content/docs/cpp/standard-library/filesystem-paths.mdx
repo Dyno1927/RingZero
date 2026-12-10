@@ -1,0 +1,118 @@
+---
+title: "std::filesystem::path & Status"
+description: "Plain-English guide to std::filesystem::path, joining paths safely, checking file existence, and non-throwing std::error_code overloads."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: Plain-English Guide
+
+### What `std::filesystem::path` Is
+
+`std::filesystem::path` (`<filesystem>`, C++17) represents a filesystem path as a dedicated value type rather than a raw `std::string`. Instead of manually stitching strings with `"/"` or `"\\"`, `path` normalizes separators and provides portable operations for joining, splitting, and querying files across <Term id="posix" /> and Windows.
+
+### Joining, Decomposing, and Querying Paths
+
+Use `/` or `/=` to append path segments (inserting a directory separator when needed), and member accessors to inspect components without manual string slicing:
+
+| Operation                   | Example (`p = "/var/log/app.tar.gz"`) | Result         |
+| :-------------------------- | :------------------------------------ | :------------- |
+| `p / "sub"` or `p /= "sub"` | `fs::path("/var") / "log"`            | `"/var/log"`   |
+| `p.parent_path()`           | Directory containing the leaf         | `"/var/log"`   |
+| `p.filename()`              | Leaf name with extension              | `"app.tar.gz"` |
+| `p.stem()`                  | Leaf name without final extension     | `"app.tar"`    |
+| `p.extension()`             | Final `.ext` suffix                   | `".gz"`        |
+
+For querying the filesystem, prefer the non-throwing `std::error_code` overloads (`exists(p, ec)`, `is_regular_file(p, ec)`, `file_size(p, ec)`) so permission or I/O failures become explicit error checks rather than exceptions.
+
+### Minimal C++20 Example
+
+```cpp
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <system_error>
+
+namespace fs = std::filesystem;
+
+int main() {
+    fs::path p = fs::current_path();
+    p /= "build";
+    p /= "app.tar.gz";
+
+    std::cout << "parent: " << p.parent_path() << '\n'
+              << "stem:   " << p.stem() << '\n'
+              << "ext:    " << p.extension() << '\n';
+
+    std::error_code ec;
+    if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
+        std::uintmax_t bytes = fs::file_size(p, ec);
+        if (!ec) {
+            std::cout << "size:   " << bytes << " bytes\n";
+        }
+    } else if (ec) {
+        std::cerr << "stat failed: " << ec.message() << '\n';
+    }
+}
+```
+
+### Common Mistakes
+
+1. **Using `+=` instead of `/=` to join paths**: `p += "file.txt"` performs raw string concatenation without a separator (`"/var/log"` becomes `"/var/logfile.txt"`). Always use `/` or `/=` to append path segments; reserve `+=` for appending suffixes like `p += ".bak"`.
+2. **Calling throwing overloads in loops without `std::error_code`**: `fs::exists(p)` and `fs::file_size(p)` throw `std::filesystem::filesystem_error` on permission errors, broken mounts, or vanishing files. In directory scans or hot paths, pass a `std::error_code&` so one unreadable entry does not unwind the whole loop.
+
+<Aside type="caution" title="Missing vs. Failed in exists(p, ec)">
+  `fs::exists(p, ec)` returns `false` with `ec` cleared (`!ec`) when the file
+  simply does not exist. `ec` is only set for real OS failures such as
+  permission denied (`EACCES`) on a parent directory.
+</Aside>
+
+---
+
+## Layer 2: Systems Internals
+
+### Native Path Encoding (`char` vs. `wchar_t`)
+
+`std::filesystem::path` stores its buffer in `path::string_type` (`std::basic_string<value_type>`), where `value_type` matches the host OS syscall ABI:
+
+| Platform                            | `path::value_type` | `path::string_type` | Native Encoding                                                     |
+| :---------------------------------- | :----------------- | :------------------ | :------------------------------------------------------------------ |
+| <Term id="posix" /> (Linux / macOS) | `char`             | `std::string`       | Byte string (UTF-8 by convention; arbitrary non-NUL bytes on Linux) |
+| Windows                             | `wchar_t`          | `std::wstring`      | UTF-16LE (`LPCWSTR` Win32 APIs)                                     |
+
+- Calling `.native()` or `.c_str()` returns `const string_type&` / `const value_type*` with zero allocation or transcoding—pass `.c_str()` directly to `open()` or `CreateFileW()`.
+- Calling `.string()` on POSIX is a copy of the underlying `std::string`, whereas on Windows it transcodes UTF-16 `wchar_t` to the narrow active code page (allocating and risking lossy replacement for non-ANSI characters). Use `.u8string()` (`std::u8string` in C++20) when you explicitly need portable UTF-8.
+
+### Dual-Signature `std::error_code` Pattern and TOCTOU Races
+
+Nearly every `<filesystem>` function ships in pairs: a throwing overload and a `noexcept` overload taking `std::error_code& ec`:
+
+```cpp
+bool exists(const path& p);
+bool exists(const path& p, std::error_code& ec) noexcept;
+
+std::uintmax_t file_size(const path& p);
+std::uintmax_t file_size(const path& p, std::error_code& ec) noexcept;
+```
+
+Internally, the throwing overload calls the `error_code` version and throws `std::filesystem::filesystem_error` if `ec` is non-zero. On success, the `noexcept` overload calls `ec.clear()`; on failure, it captures `errno` (via `std::generic_category()` on POSIX) or `GetLastError()` (via `std::system_category()` on Windows). `file_size(p, ec)` returns `static_cast<std::uintmax_t>(-1)` on error.
+
+Even with `std::error_code`, checking `fs::exists(p, ec)` before opening a file introduces a <Term id="toctou" /> race condition:
+
+```cpp
+// BAD: TOCTOU race between stat() inside exists() and open() inside ifstream.
+std::error_code ec;
+if (fs::exists(p, ec)) {
+    // Another process can unlink, truncate, or swap p for a symlink right here.
+    std::ifstream in(p, std::ios::binary);
+}
+
+// GOOD: Open directly and handle failure at the syscall boundary.
+std::ifstream in(p, std::ios::binary);
+if (!in.is_open()) {
+    // Handle missing file or permission error atomically with the open attempt.
+}
+```
+
+`exists()` issues a `stat(2)`/`GetFileAttributesW()` call, and `std::ifstream` later issues an `open(2)`/`CreateFileW()` call. Between those two syscalls, the filesystem state can change—breaking correctness in concurrent programs and creating symlink-swap vulnerabilities in privileged code. Skip the pre-check and attempt the `open` directly.

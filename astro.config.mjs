@@ -183,12 +183,24 @@ export default defineConfig({
                   slug: "cpp/standard-library/iostream",
                 },
                 {
-                  label: "<functional> & Callables",
-                  slug: "cpp/standard-library/functional",
+                  label: "Lambdas & Captures",
+                  slug: "cpp/standard-library/lambdas",
                 },
                 {
-                  label: "Containers & Views",
-                  slug: "cpp/standard-library/containers-and-views",
+                  label: "std::function, SBO & std::invoke",
+                  slug: "cpp/standard-library/function-wrappers",
+                },
+                {
+                  label: "std::vector & Dynamic Arrays",
+                  slug: "cpp/standard-library/vector",
+                },
+                {
+                  label: "std::string_view & Zero-Copy Slices",
+                  slug: "cpp/standard-library/string-view",
+                },
+                {
+                  label: "std::span & Contiguous Buffers",
+                  slug: "cpp/standard-library/span",
                 },
                 {
                   label: "<algorithm> & Execution Policies",
@@ -199,12 +211,24 @@ export default defineConfig({
                   slug: "cpp/standard-library/chrono",
                 },
                 {
-                  label: "Vocabulary Types (<optional>, <variant>, <expected>)",
-                  slug: "cpp/standard-library/vocabulary-types",
+                  label: "std::optional & Nullable Values",
+                  slug: "cpp/standard-library/optional",
                 },
                 {
-                  label: "<filesystem> & System Paths",
-                  slug: "cpp/standard-library/filesystem",
+                  label: "std::variant & Type-Safe Unions",
+                  slug: "cpp/standard-library/variant",
+                },
+                {
+                  label: "std::expected & Exception-Free Errors",
+                  slug: "cpp/standard-library/expected",
+                },
+                {
+                  label: "std::filesystem::path & Status",
+                  slug: "cpp/standard-library/filesystem-paths",
+                },
+                {
+                  label: "std::filesystem: Iteration & Ops",
+                  slug: "cpp/standard-library/filesystem-operations",
                 },
                 {
                   label: "<memory> & Allocator Internals",

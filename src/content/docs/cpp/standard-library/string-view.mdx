@@ -1,0 +1,148 @@
+---
+title: "std::string_view & Zero-Copy Slices"
+description: "Plain-English guide to std::string_view, avoiding string copies, and dangling-lifetime / null-termination traps."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: Plain-English Guide
+
+### What `std::string_view` Is
+
+`std::string_view` (`<string_view>`, C++17) is a read-only, non-owning window into an existing string—just a pointer to the first character and a length. It never allocates heap memory and never copies characters, whether it points at a string literal, a `std::string`, a `char[]` buffer, or a slice inside one.
+
+Because it does not own the characters, the underlying string must stay alive and unchanged for as long as you use the view.
+
+### `std::string_view` vs. `const std::string&`
+
+Use `std::string_view` **passed by value** for read-only string parameters when your function just inspects characters (parsing, searching, logging, slicing).
+
+| Parameter Type       | String Literal (`"abc"`)                          | `std::string` | Substring Slice             | C API (`c_str()`) |
+| :------------------- | :------------------------------------------------ | :------------ | :-------------------------- | :---------------- |
+| `std::string_view`   | Zero copy, no allocation                          | Zero copy     | $O(1)$ slice                | Needs copy first  |
+| `const std::string&` | Constructs temporary `std::string` (may allocate) | Zero copy     | Allocates new `std::string` | Has `.c_str()`    |
+
+Keep `const std::string&` (or pass `std::string` by value and `std::move` it) when you need to store an owning `std::string` or pass a guaranteed null-terminated pointer straight to a C function.
+
+### Minimal C++20 Example
+
+```cpp
+#include <iostream>
+#include <string>
+#include <string_view>
+
+void printKeyValue(std::string_view line) {
+    auto sep = line.find('=');
+    if (sep == std::string_view::npos) return;
+
+    std::string_view key = line.substr(0, sep); // O(1), zero allocation
+    line.remove_prefix(sep + 1);                // Advances pointer + shrinks size in O(1)
+
+    std::cout << key << " -> " << line << '\n';
+}
+
+int main() {
+    printKeyValue("port=8080");              // String literal: no std::string constructed
+    std::string owned = "host=localhost";
+    printKeyValue(owned);                    // std::string: implicit view, no copy
+}
+```
+
+`remove_prefix(n)` and `remove_suffix(n)` shrink the view in place without touching the underlying characters.
+
+### Common Mistakes
+
+1. **Returning a `std::string_view` to a local `std::string`**: The local `std::string` is destroyed when the function returns, leaving the view pointing at freed stack or heap memory. Reading it is <Term id="ub" />.
+
+```cpp
+std::string_view makeGreeting() {
+    std::string s = "hello";
+    return s; // UB: s dies at return; returned view dangles
+}
+```
+
+Return `std::string` when constructing a new string inside a function.
+
+2. **Passing `.data()` to C APIs expecting `'\0'`**: A `std::string_view` is **not** guaranteed to be null-terminated (`substr()` and `remove_suffix()` drop the trailing `'\0'`, and a default-constructed view has `data() == nullptr`). Passing `sv.data()` to `std::fopen`, `std::strlen`, or `printf("%s", ...)` reads past the end of the slice (<Term id="ub" />).
+
+```cpp
+#include <cstdio>
+#include <string>
+#include <string_view>
+
+void openConfig(std::string_view path) {
+    // UB: path.data() is not guaranteed to be null-terminated.
+    // std::FILE* f = std::fopen(path.data(), "r");
+
+    // Safe: create an owning null-terminated std::string for C APIs.
+    std::string owned(path);
+    std::FILE* f = std::fopen(owned.c_str(), "r");
+    if (f) std::fclose(f);
+}
+```
+
+<Aside type="caution" title="No Null-Termination Guarantee">
+  Always use `sv.size()` (or `std::string(sv).c_str()` for C functions) instead
+  of assuming `sv.data()[sv.size()] == '\0'`.
+</Aside>
+
+---
+
+## Layer 2: Systems Internals
+
+### 16-Byte Register-Passable Layout
+
+On 64-bit targets, `std::string_view` stores two 8-byte fields—a `const char*` pointer and a `std::size_t` length (`sizeof(std::string_view) == 16`; exact field order is implementation-defined):
+
+```text
+std::string_view (16 bytes, 64-bit):
+┌──────────────────────────────┬──────────────────────────────┐
+│ const char* data (8 B)       │ std::size_t size (8 B)       │
+└──────────────────────────────┴──────────────────────────────┘
+```
+
+Because it is trivially copyable and fits in two 64-bit registers, ABIs such as System V AMD64 and AAPCS64 pass `std::string_view` by value directly in CPU registers (`rdi`/`rsi` on x86-64). Passing `const std::string_view&` instead forces callers to pass an 8-byte pointer and forces the callee to dereference memory to read `data` and `size`.
+
+### Why `sv.substr()` Is $O(1)$ While `std::string::substr()` Allocates
+
+- **`std::string_view::substr(pos, count)`**: Validates `pos <= size()` (throwing `std::out_of_range` otherwise), then returns `std::string_view(data() + pos, std::min(count, size() - pos))`. Cost is pointer addition plus one integer comparison—$O(1)$, zero character copies, zero heap traffic.
+- **`std::string::substr(pos, count)`**: Constructs a new owning `std::string` by copying `count` bytes into its own buffer. Any slice longer than the library's <Term id="sso" /> inline buffer (15 chars in `libstdc++`, 22 chars in `libc++` on 64-bit) triggers a heap allocation and an $O(n)$ `memcpy`.
+
+### Lifetime Pitfalls: Temporaries, Reallocation, and Moves
+
+A `std::string_view` never extends the lifetime of a temporary `std::string` beyond the full-expression, and never tracks buffer relocation:
+
+```cpp
+#include <string>
+#include <string_view>
+
+std::string buildPrefix();
+
+void lifetimeTraps() {
+    // 1. Temporary std::string dies at the semicolon -> sv dangles (UB on read).
+    std::string_view sv = buildPrefix() + "_v2";
+
+    // 2. Reallocation frees the old buffer -> slice dangles (UB on read).
+    std::string buf = "alpha";
+    std::string_view slice = buf;
+    buf.append(1024, 'x'); // Exceeds capacity; old buffer is freed or overwritten.
+
+    // 3. Moving an SSO string invalidates views into its inline buffer (UB on read).
+    std::string small = "tiny";
+    std::string_view smallView = small;
+    std::string moved = std::move(small);
+    (void)sv;
+    (void)slice;
+    (void)smallView;
+    (void)moved;
+}
+```
+
+<Aside type="danger" title="SSO Moves Also Invalidate Views">
+  Even when a `std::string` never touches the heap, its inline <Term id="sso" />{" "}
+  buffer lives inside the `std::string` object itself. Moving or swapping that{" "}
+  `std::string` leaves every `std::string_view` pointing at the moved-from
+  object in an invalid state (<Term id="ub" />
+  ).
+</Aside>

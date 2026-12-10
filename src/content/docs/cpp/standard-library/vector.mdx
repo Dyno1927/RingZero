@@ -1,0 +1,143 @@
+---
+title: "std::vector & Dynamic Arrays"
+description: "Plain-English guide to std::vector, reserve vs resize, iterator invalidation, and 24-byte heap-buffer internals."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+`std::vector<T>` (`<vector>`) is C++'s default resizable array. Unlike a fixed `std::array<T, N>`, it manages a heap buffer that grows automatically as you append elements, while keeping every element contiguous in memory.
+
+---
+
+## Layer 1: Plain-English Guide
+
+### What `std::vector<T>` Is
+
+A `std::vector<T>` stores elements side-by-side in a single contiguous block of memory, identical to a raw C array. Because elements have no gaps between them:
+
+- **O(1) random access:** `v[i]` compiles down to a single base-pointer plus offset load.
+- **Hardware prefetching:** Sequential traversal walks straight across adjacent <Term id="cache-line" /> blocks instead of chasing scattered heap pointers like `std::list`.
+
+<Aside type="note" title="The std::vector<bool> Exception">
+  `std::vector<bool>` is a space-optimized standard specialization that packs bits instead of storing `bool` objects. It is not a contiguous `bool` array and `v[i]` returns a proxy object rather than `bool&`. Use `std::vector<uint8_t>` or `std::vector<char>` if you need real `bool`-sized contiguous bytes.
+</Aside>
+
+### Core Operations: `push_back`, `emplace_back`, `size()`, `capacity()`, `reserve()`, `resize()`
+
+| Member / Operation      | Effect on `size()` | Effect on `capacity()`      | What It Actually Does                                                                       |
+| :---------------------- | :----------------- | :-------------------------- | :------------------------------------------------------------------------------------------ |
+| `push_back(val)`        | `+1`               | Unchanged, or grows if full | Copies or moves `val` to the end of the buffer. Returns `void`.                             |
+| `emplace_back(args...)` | `+1`               | Unchanged, or grows if full | Constructs `T(args...)` directly in-place at the end. Returns `T&` (C++17+).                |
+| `size()`                | —                  | —                           | Number of live, constructed elements currently in the vector.                               |
+| `capacity()`            | —                  | —                           | Total elements the allocated buffer can hold before reallocating.                           |
+| `reserve(n)`            | Unchanged          | `max(capacity(), n)`        | Pre-allocates raw storage for at least `n` elements without constructing any `T`.           |
+| `resize(n)`             | `n`                | `max(capacity(), n)`        | Constructs default elements if `n > size()`, or destroys trailing elements if `n < size()`. |
+
+### Minimal Runnable C++20 Example
+
+```cpp
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct Entry {
+    int id;
+    std::string label;
+};
+
+int main() {
+    std::vector<Entry> items;
+    items.reserve(4); // Allocates storage for 4 Entry objects; size() is still 0.
+
+    items.push_back(Entry{1, "alpha"}); // Builds temporary Entry, then moves it in.
+    items.emplace_back(2, "beta");      // Constructs Entry{2, "beta"} directly in-place.
+
+    std::cout << "size=" << items.size()
+              << " capacity=" << items.capacity() << '\n';
+
+    for (const auto& item : items) {
+        std::cout << item.id << ": " << item.label << '\n';
+    }
+}
+```
+
+### Common Mistakes
+
+1. **Modifying a vector while iterating over it (<Term id="ub" />):**
+   Adding or erasing elements inside a range-based `for` loop (or while holding an iterator/pointer/reference) can invalidate the loop's internal iterators. Reading or incrementing an invalidated iterator is **Undefined Behavior (UB)**.
+
+   ```cpp
+   std::vector<int> nums{1, 2, 3};
+   for (int x : nums) {
+       if (x == 2) {
+           nums.push_back(4); // May reallocate! Loop iterator becomes dangling -> UB.
+       }
+   }
+   ```
+
+   Use an index-based loop (`for (std::size_t i = 0; i < nums.size(); ++i)`) if appending during iteration, or `std::erase_if(nums, pred)` (C++20) when removing elements.
+
+2. **Calling `resize()` when you meant `reserve()`:**
+   `resize(100)` creates 100 default-initialized elements (`size() == 100`). A subsequent `push_back(x)` appends at index `100`, leaving 100 zero/empty elements at the front. Use `reserve(100)` when you only want to pre-allocate capacity before pushing.
+
+---
+
+## Layer 2: Systems Internals
+
+### 24-Byte Stack Layout
+
+On 64-bit platforms using the default stateless `std::allocator<T>` (via Empty Base Optimization or `[[no_unique_address]]`), `sizeof(std::vector<T>)` is **24 bytes**—three raw pointers on the stack (or enclosing struct) managing a single heap allocation:
+
+```text
+Stack (24 bytes)                       Heap Buffer (contiguous raw + live storage)
+┌────────────────────┐                 ┌────────┬────────┬────────┬────────┬────────┐
+│ begin          (8B)├────────────────►│  T[0]  │  T[1]  │  T[2]  │ (raw)  │ (raw)  │
+├────────────────────┤                 └────────┴────────┴────────┴────────┴────────┘
+│ end            (8B)├───────────────────────────────────────────▲                 ▲
+├────────────────────┤                                           │                 │
+│ end_of_storage (8B)├───────────────────────────────────────────┴─────────────────┘
+└────────────────────┘
+                                       |◄─── size() = end - begin ───►|
+                                       |◄────── capacity() = end_of_storage - begin ──────►|
+```
+
+- `[begin, end)` holds live, constructed `T` objects.
+- `[end, end_of_storage)` is **uninitialized raw storage**—no `T` constructors have run there, and `~vector()` only destroys `[begin, end)`.
+- `empty()` checks `begin == end`; `size()` is `end - begin`; `capacity()` is `end_of_storage - begin`.
+- Actual member names are implementation-defined (e.g., `_M_start`/`_M_finish`/`_M_end_of_storage` in libstdc++, `__begin_`/`__end_`/`__end_cap_` in libc++, `_Myfirst`/`_Mylast`/`_Myend` in MSVC STL).
+
+### Geometric Growth Factor & `noexcept` Move Requirement
+
+When `end == end_of_storage` on insertion, `std::vector` allocates a larger buffer, transfers existing elements, destroys the old elements, and frees the old buffer. To guarantee **amortized O(1)** `push_back`, capacity grows geometrically rather than linearly:
+
+- **Implementation-defined growth factor:** GCC's `libstdc++` and LLVM's `libc++` grow by **`2.0x`** (`max(2 * cap, cap + n)`). MSVC's STL grows by **`1.5x`** (`cap + cap / 2`), allowing a sequence of previously freed buffers to eventually sum to a large enough contiguous region for allocator reuse.
+
+During reallocation, `std::vector` must preserve the **strong exception guarantee**: if transferring an element throws, the original vector must remain unmodified. It achieves this via `std::move_if_noexcept`:
+
+1. If `std::is_nothrow_move_constructible_v<T>` is `true` (or `T` is move-only / non-copyable), elements are **moved** into the new buffer.
+2. If `T`'s move constructor is potentially throwing _and_ `T` is copy-constructible, `std::vector` **falls back to copying** every element so an exception mid-transfer leaves the old buffer untouched.
+
+<Aside type="caution" title="Mark Move Constructors noexcept">
+  Always mark user-defined move constructors and move assignment operators `noexcept` when they do not allocate or throw. Omitting `noexcept` silently turns every `std::vector<T>` reallocation into `O(N)` deep copies instead of `O(N)` pointer steals.
+</Aside>
+
+### Exact Iterator, Pointer, and Reference Invalidation Rules
+
+Using an invalidated iterator, pointer, or reference (other than assigning a new valid value to an iterator) is **Undefined Behavior (UB)**.
+
+| Operation                    | Reallocation / Condition                    | What Is Invalidated                                                                      | What Remains Valid                                                                  |
+| :--------------------------- | :------------------------------------------ | :--------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- |
+| `push_back` / `emplace_back` | `size() == capacity()` (reallocates)        | **All** iterators, pointers, references (including `end()`)                              | None                                                                                |
+| `push_back` / `emplace_back` | `size() < capacity()` (no realloc)          | `end()` only                                                                             | All element iterators, pointers, references                                         |
+| `insert` / `emplace`         | Reallocates                                 | **All** iterators, pointers, references (including `end()`)                              | None                                                                                |
+| `insert` / `emplace`         | No reallocation                             | Iterators, pointers, references **at or after** insertion point (including `end()`)      | Iterators, pointers, references **before** insertion point                          |
+| `erase`                      | Always (never reallocates)                  | Iterators, pointers, references **at or after** first erased element (including `end()`) | Iterators, pointers, references **before** erased range                             |
+| `pop_back`                   | Always (never reallocates)                  | Last element and `end()`                                                                 | All earlier element iterators, pointers, references                                 |
+| `clear`                      | Never frees buffer (`capacity()` unchanged) | **All** element iterators, pointers, references, and `end()`                             | Underlying capacity only                                                            |
+| `reserve` / `shrink_to_fit`  | Capacity changes (reallocates)              | **All** iterators, pointers, references (including `end()`)                              | None (all remain valid if capacity is unchanged)                                    |
+| `swap` / move                | Equal or propagating allocators             | `end()` may be invalidated                                                               | Element iterators, pointers, references (now refer to the target vector's elements) |
+
+<Aside type="danger" title="Dereferencing end() or Stale &v[i]">
+  Even when `size() < capacity()`, saving `T* p = &v.back()` or caching `auto it = v.end()` before a reallocating `push_back` leaves you with a dangling address. Once reallocation frees the old heap block, dereferencing `p` or comparing `it` is **UB**.
+</Aside>

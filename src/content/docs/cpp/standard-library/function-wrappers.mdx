@@ -1,0 +1,161 @@
+---
+title: "std::function, SBO & std::invoke"
+description: "Plain-English guide to type-erased callables, std::function, std::move_only_function, Small Buffer Optimization (SBO), and std::invoke."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: Plain-English Guide
+
+Every C++ lambda has a distinct, unnamed type, and a raw function pointer (`void (*)(int)`) cannot hold captured state. `std::function<R(Args...)>` solves this by giving any callable with a compatible signature—function pointers, lambdas with captures, or custom functors—a single uniform type you can store in containers or pass across non-template interfaces.
+
+### Minimal Runnable C++20 Example
+
+This example builds a callback registry using `std::function`, dispatches each entry via `std::invoke`, and shows `std::invoke` calling a pointer-to-member function uniformly:
+
+```cpp
+#include <functional>
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct Logger {
+    std::string prefix;
+    void log(int code) const {
+        std::cout << prefix << ": " << code << '\n';
+    }
+};
+
+void freeHandler(int code) {
+    std::cout << "freeHandler: " << code << '\n';
+}
+
+struct Functor {
+    int offset;
+    void operator()(int code) const {
+        std::cout << "Functor: " << (code + offset) << '\n';
+    }
+};
+
+int main() {
+    std::vector<std::function<void(int)>> callbacks;
+
+    callbacks.push_back(freeHandler);
+    callbacks.push_back(Functor{10});
+
+    int threshold = 5;
+    callbacks.push_back([threshold](int code) {
+        if (code > threshold) {
+            std::cout << "lambda: " << code << '\n';
+        }
+    });
+
+    for (const auto& cb : callbacks) {
+        std::invoke(cb, 12);
+    }
+
+    // std::invoke also handles member pointers with the same call syntax
+    Logger logger{"[INFO]"};
+    std::invoke(&Logger::log, logger, 200);
+}
+```
+
+`std::invoke(f, args...)` (C++17, `constexpr` in C++20) applies the standard `INVOKE` rules so generic code does not need separate syntax for free functions, functors, `obj.*pmf`, or `ptr->*pmf`.
+
+### Common Mistakes
+
+#### 1. Calling an Empty `std::function`
+
+A default-constructed `std::function` (or one assigned `nullptr`) holds no target. Calling it throws `std::bad_function_call`. Always check `if (cb)` before invoking an optional callback:
+
+```cpp
+#include <functional>
+#include <iostream>
+
+int main() {
+    std::function<void()> cb; // empty
+    if (cb) {
+        cb(); // skipped safely
+    }
+
+    try {
+        cb(); // throws std::bad_function_call
+    } catch (const std::bad_function_call& e) {
+        std::cout << "Empty callback: " << e.what() << '\n';
+    }
+}
+```
+
+#### 2. Capturing Move-Only Types (`std::unique_ptr`)
+
+`std::function` requires its target callable to be copy-constructible—even if you never copy the `std::function` object itself. A lambda that captures a `std::unique_ptr` by move is move-only, so storing it in `std::function` fails to compile.
+
+In C++23, use `std::move_only_function` (`<functional>`), which drops the copy requirement and also lets you preserve `const` and `noexcept` qualifiers in the wrapper signature:
+
+```cpp
+// Requires C++23 (-std=c++23)
+#include <functional>
+#include <iostream>
+#include <memory>
+
+int main() {
+    auto ptr = std::make_unique<int>(42);
+
+    // std::function<int()> f = [p = std::move(ptr)] { return *p; }; // compile error: not copyable
+    std::move_only_function<int()> task = [p = std::move(ptr)]() {
+        return *p;
+    };
+
+    if (task) {
+        std::cout << task() << '\n';
+    }
+}
+```
+
+<Aside type="caution" title="Empty std::move_only_function Is UB">
+  Unlike `std::function` (which checks for emptiness and throws
+  `std::bad_function_call`), calling an empty `std::move_only_function` is{" "}
+  <Term id="ub" /> (Undefined Behavior). Guard every call with `if (task)`
+  unless emptiness is impossible by construction.
+</Aside>
+
+---
+
+## Layer 2: Systems Internals
+
+### Type Erasure & Small Buffer Optimization (SBO)
+
+`std::function<R(Args...)>` has a fixed static size regardless of which callable it holds. Internally, standard library implementations combine **type erasure** with <Term id="sbo" /> (**Small Buffer Optimization**):
+
+```text
+std::function<void(int)>  (fixed sizeof, e.g. 24–64 bytes, implementation-defined)
++-----------------------------------+
+| control / vtable / manager ptr    |  --> static ops table for target type T
+|                                   |      (invoke, copy, move, destroy)
++-----------------------------------+
+| inline SBO storage  [ N bytes ]   |  holds T directly if sizeof(T) <= N
+|   OR                              |  (and alignment/nothrow-move fit)
+| pointer to heap-allocated T       |  otherwise allocates T with operator new
++-----------------------------------+
+```
+
+1. **Type erasure:** Assigning a callable of concrete type `T` instantiates a tiny static operations table (either a virtual base class with a derived template `Model<T>` or a struct of function pointers) that knows how to invoke, copy, move, and destroy `T`, erasing `T` behind a uniform interface.
+2. **Inline SBO buffer vs. heap allocation:**
+   - **Small callables** (function pointers, `std::reference_wrapper`, small lambdas capturing a pointer or a couple of `int`s) are placement-newed directly into the inline byte buffer inside `std::function` with zero heap allocations.
+   - **Large callables** (lambdas capturing large arrays, several `std::string`s, or types failing alignment / `nothrow` move constraints) fall back to dynamic allocation (`new T`), storing only the heap pointer in the wrapper.
+
+The C++ standard does **not** specify the SBO buffer capacity; exact `sizeof(std::function)` and the SBO cutoff are **implementation-defined** (commonly around 16–24 bytes of inline payload across libstdc++, libc++, and MSVC STL, plus a vtable/manager pointer). Moving a `std::function` whose target sits in the SBO buffer must invoke the target's move constructor; therefore, many implementations require `std::is_nothrow_move_constructible_v<T>` for SBO eligibility so `std::function` move construction can remain `noexcept`.
+
+### Virtual/Indirect Call Overhead vs. Templates
+
+Calling a `std::function` requires loading the erased function/vtable pointer and jumping through an indirect call. Unless the compiler can prove the exact target type at the call site (devirtualization), that indirect branch blocks inlining:
+
+| Mechanism                                     | Call Dispatch                        | Heap Allocation                      | Binary Size / Compile Time                       |
+| --------------------------------------------- | ------------------------------------ | ------------------------------------ | ------------------------------------------------ |
+| Template parameter (`template <typename F>`)  | Direct call; fully inlineable        | None                                 | Instantiates code per unique callable type       |
+| Function pointer (`R (*)(Args...)`)           | Indirect call                        | None                                 | Single instantiation; stateless only             |
+| `std::function<R(Args...)>`                   | Indirect/virtual call + empty check  | None if SBO fits; `new` if too large | Single instantiation; uniform storage type       |
+| `std::move_only_function<R(Args...)>` (C++23) | Indirect call (no empty-throw check) | None if SBO fits; `new` if too large | Single instantiation; supports move-only targets |
+
+Use a template parameter (`template <typename F>`) or `std::invocable<Args...>` concept on hot paths where the callable is known at compile time (algorithms, tight loops). Reserve `std::function` and `std::move_only_function` for runtime polymorphism: heterogenous callback tables, stored event handlers, or ABI/header boundaries where templates cannot cross.

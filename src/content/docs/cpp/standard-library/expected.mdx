@@ -1,0 +1,216 @@
+---
+title: "std::expected & Exception-Free Errors"
+description: "Plain-English guide to std::expected (C++23), returning values or errors without exceptions, and monadic error chaining."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+`std::expected<T, E>` (`<expected>`, C++23) is a discriminated sum type that holds either an expected result of type `T` **or** an error of type `E` (like Rust's `Result<T, E>`). It lets functions return rich, typed errors directly through normal return values without throwing C++ exceptions or overloading out-parameters.
+
+---
+
+## Layer 1: Plain-English Guide
+
+### What `std::expected<T, E>` Is
+
+A `std::expected<T, E>` object always contains exactly one of two states:
+
+- **Expected value (`T`):** the operation succeeded.
+- **Unexpected error (`E`):** the operation failed, and `E` explains why.
+
+```text
+std::expected<std::uint16_t, ParseError>
+┌───────────────────┬───────────────────────────────┐
+│ has_value == true │ uint16_t value (e.g. 8080)    │  <-- *res / res.value()
+├───────────────────┼───────────────────────────────┤
+│ has_value == false│ ParseError err (OutOfRange)   │  <-- res.error()
+└───────────────────┴───────────────────────────────┘
+```
+
+### Core Operations
+
+| Operation                       | Meaning                                       | Precondition / Notes                           |
+| :------------------------------ | :-------------------------------------------- | :--------------------------------------------- |
+| `res.has_value()` / `bool(res)` | `true` if holding `T`, `false` if holding `E` | Always safe to call                            |
+| `*res` / `res->member`          | Unchecked access to `T`                       | <Term id="ub" /> if `!res.has_value()`         |
+| `res.value()`                   | Checked access to `T`                         | Throws `std::bad_expected_access<E>` if `!res` |
+| `res.value_or(fallback)`        | Returns `T` if present, else `fallback`       | Requires `T` non-`void`                        |
+| `res.error()`                   | Unchecked access to `E`                       | <Term id="ub" /> if `res.has_value()`          |
+| `std::unexpected(err)`          | Wraps `E` to construct the error state        | Disambiguates when `T` and `E` match           |
+
+Because `T` and `E` can be the same type (for example, `std::expected<int, int>`), returning an error requires wrapping it with `std::unexpected(err)` (or `std::unexpected{err}`). Returning a plain `T` constructs the success state.
+
+### `std::expected<void, E>` for Side-Effect Functions
+
+When a function has no value to return on success—only success or an error—use the `std::expected<void, E>` specialization:
+
+```cpp
+#include <expected>
+#include <string_view>
+
+enum class ConfigError { MissingKey, InvalidPort };
+
+[[nodiscard]] std::expected<void, ConfigError>
+validateConfig(std::string_view key, int port) {
+    if (key.empty()) {
+        return std::unexpected{ConfigError::MissingKey};
+    }
+    if (port <= 0 || port > 65535) {
+        return std::unexpected{ConfigError::InvalidPort};
+    }
+    return {}; // Success: engaged void state
+}
+```
+
+### Minimal Runnable C++23 Example
+
+`parsePort` parses a TCP port without exceptions or heap allocations, returning either a `std::uint16_t` or a `ParseError`:
+
+```cpp
+#include <charconv>
+#include <cstdint>
+#include <expected>
+#include <iostream>
+#include <string_view>
+
+enum class ParseError { Empty, InvalidDigit, OutOfRange };
+
+[[nodiscard]] std::expected<std::uint16_t, ParseError>
+parsePort(std::string_view input) {
+    if (input.empty()) {
+        return std::unexpected{ParseError::Empty};
+    }
+    std::uint32_t port = 0;
+    const char *begin = input.data();
+    const char *end = begin + input.size();
+    auto [ptr, ec] = std::from_chars(begin, end, port);
+    if (ec == std::errc::result_out_of_range || port > 65535) {
+        return std::unexpected{ParseError::OutOfRange};
+    }
+    if (ec != std::errc{} || ptr != end) {
+        return std::unexpected{ParseError::InvalidDigit};
+    }
+    return static_cast<std::uint16_t>(port);
+}
+
+int main() {
+    for (std::string_view raw : {"8080", "99999", "abc", ""}) {
+        auto res = parsePort(raw);
+        if (res.has_value()) {
+            std::cout << raw << " -> port " << *res << '\n';
+        } else {
+            std::cout << raw << " -> error #"
+                      << static_cast<int>(res.error()) << '\n';
+        }
+    }
+}
+```
+
+### Common Mistakes
+
+1. **Dereferencing `*res` without checking `has_value()`:** Calling `*res` or `res->` when `!res` is <Term id="ub" />—it reads the `E` union member as if it were a `T`. The mirror mistake, calling `res.error()` when `res.has_value()` is `true`, is also <Term id="ub" />.
+2. **Ignoring a returned `std::expected`:** Unlike exceptions, an unchecked `std::expected` error silently disappears if the caller discards the return value. The C++23 standard does **not** require `std::expected` itself to be `[[nodiscard]]` (compiler diagnostics vary by standard library), so mark functions returning `std::expected`—especially `std::expected<void, E>`—with `[[nodiscard]]`.
+
+```cpp
+#include <expected>
+
+enum class Err { Failed };
+
+std::expected<int, Err> getCount() { return std::unexpected{Err::Failed}; }
+
+void badUsage() {
+    getCount();                 // Error silently dropped if not [[nodiscard]]
+    auto res = getCount();
+    int x = *res;               // UB: res holds Err, not int
+    (void)x;
+}
+```
+
+---
+
+## Layer 2: Systems Internals
+
+### Inline Tagged Union Layout & Zero-Overhead Paths
+
+`std::expected<T, E>` stores `T` and `E` in an inline `union` paired with a 1-byte `bool` tag (`has_val`):
+
+```text
+Typical layout (implementation-defined padding):
+┌──────────────────────────────┬──────────┬─────────┐
+│ union { T val; E err; }      │ bool tag │ padding │
+│ size = max(sizeof(T), E)     │ 1 byte   │ align   │
+└──────────────────────────────┴──────────┴─────────┘
+```
+
+For `std::expected<void, E>`, the `T` alternative carries zero bytes, so the object only holds `E` (if any) and the `bool` tag. Exact member order and padding are implementation-defined.
+
+This design gives `std::expected` three systems-level properties:
+
+- **Zero heap allocation:** Both `T` and `E` live inline inside the object (on the stack or in registers when small and trivially copyable).
+- **Zero stack-unwinding tables:** Returning `std::expected` uses the ordinary function return path. Error propagation emits no `.eh_frame` / LSDA unwind tables, no RTTI lookup, and no `__cxa_throw` heap allocation.
+- **`-fno-exceptions` compatible:** Works directly in kernels, firmware, and engines built with `-fno-exceptions`. (Calling `.value()` under `-fno-exceptions` is implementation-defined or ill-formed depending on the standard library; stick to `has_value()` + `*res` or monadic combinators.)
+
+<Aside type="note" title="Cost Model vs. Exceptions">
+  Exceptions optimize for the non-throwing path (zero branch per call, expensive
+  unwind on failure). `std::expected` pays one predictable branch (`has_val`)
+  per check, making failures as cheap as returning an integer—ideal when errors
+  like parse failures or `EAGAIN` happen frequently.
+</Aside>
+
+### Monadic Chaining: `and_then`, `transform`, `transform_error`
+
+C++23 adds member combinators that chain fallible steps without nested `if (!res) return std::unexpected{res.error()};` boilerplate:
+
+| Method                | Runs when      | Callback signature                 | Return type           |
+| :-------------------- | :------------- | :--------------------------------- | :-------------------- |
+| `.and_then(f)`        | `has_value()`  | `f(T)` $\to$ `std::expected<U, E>` | `std::expected<U, E>` |
+| `.transform(f)`       | `has_value()`  | `f(T)` $\to$ `U` (or `void`)       | `std::expected<U, E>` |
+| `.transform_error(f)` | `!has_value()` | `f(E)` $\to$ `G`                   | `std::expected<T, G>` |
+
+(`.or_else(f)` complements these by running `f(E)` $\to$ `std::expected<T, G>` to recover from an error.)
+
+A common pattern at OS boundaries is translating raw `errno` integers into a typed domain enum with `.transform_error()`, then chaining further `std::expected` calls with `.and_then()` and `.transform()`:
+
+```cpp
+#include <cerrno>
+#include <cstdint>
+#include <expected>
+#include <iostream>
+#include <string_view>
+
+enum class IoError { NotFound, PermissionDenied, InvalidArg, Unknown };
+
+IoError mapErrno(int err) {
+    switch (err) {
+    case ENOENT: return IoError::NotFound;
+    case EACCES: return IoError::PermissionDenied;
+    case EINVAL: return IoError::InvalidArg;
+    default:     return IoError::Unknown;
+    }
+}
+
+[[nodiscard]] std::expected<int, int> openMockFd(std::string_view path) {
+    if (path.empty()) return std::unexpected{EINVAL};
+    if (path == "/root/secret") return std::unexpected{EACCES};
+    return 3;
+}
+
+[[nodiscard]] std::expected<std::uint32_t, IoError> readHeaderMagic(int fd) {
+    if (fd < 0) return std::unexpected{IoError::InvalidArg};
+    return 0x7F454C46u;
+}
+
+int main() {
+    auto magic = openMockFd("/root/secret")
+                     .transform_error(mapErrno)      // int (errno) -> IoError
+                     .and_then(readHeaderMagic)      // int fd -> expected<uint32_t, IoError>
+                     .transform([](std::uint32_t m) { return m & 0xFFFFu; });
+
+    if (magic.has_value()) {
+        std::cout << "magic low16=0x" << std::hex << *magic << '\n';
+    } else {
+        std::cout << "failed with IoError #" << static_cast<int>(magic.error()) << '\n';
+    }
+}
+```

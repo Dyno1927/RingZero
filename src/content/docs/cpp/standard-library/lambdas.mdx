@@ -1,0 +1,166 @@
+---
+title: "Lambdas & Captures"
+description: "Plain-English guide to C++ lambdas, capture modes ([=], [&]), mutable lambdas, and dangling reference traps."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: Plain-English Guide
+
+A **lambda** is an inline, anonymous function you write right at the call site—useful for passing custom comparators to `std::sort`, work to `std::thread`, or short callbacks without declaring a separate named function.
+
+Basic syntax:
+
+```cpp
+[captures](parameters) { body }
+```
+
+### Minimal Runnable C++20 Example
+
+```cpp
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <vector>
+
+int main() {
+    std::vector<int> nums{5, 2, 9, 1, 7};
+    int pivot = 4;
+
+    // Sort descending by absolute distance from `pivot`
+    std::sort(nums.begin(), nums.end(), [pivot](int a, int b) {
+        return std::abs(a - pivot) > std::abs(b - pivot);
+    });
+
+    for (int n : nums) {
+        std::cout << n << ' ';
+    }
+    std::cout << '\n';
+}
+```
+
+### Capture Modes
+
+The `[...]` introducer controls which outer local variables the lambda can see and how it stores them:
+
+| Capture   | Meaning               | Notes                                                                                                                                                       |
+| --------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[]`      | Capture nothing       | Only parameters, local variables inside the lambda, and globals/statics are accessible.                                                                     |
+| `[=]`     | Default by-value      | Copies outer locals used in the body when the lambda is created. (C++20 deprecates implicit `this` capture under `[=]`; write `[=, this]` or `[=, *this]`.) |
+| `[&]`     | Default by-reference  | Stores references to outer locals used in the body; reads and writes affect the originals.                                                                  |
+| `[x, &y]` | Explicit mix          | Copies `x` by value and binds `y` by reference. Prefer explicit lists so dependencies stay obvious.                                                         |
+| `mutable` | Allow mutating copies | Placed after `()`: `[]() mutable {}`. Lets the lambda modify its **own** by-value copies without changing the outer variables.                              |
+
+```cpp
+#include <iostream>
+
+int main() {
+    int a = 10;
+    int b = 20;
+
+    auto byVal = [=]() { return a + b; };              // copies a and b
+    auto byRef = [&]() { a += 5; };                    // modifies outer `a`
+    auto mixed = [a, &b]() mutable { a += 1; b += 1; }; // modifies own `a`, outer `b`
+
+    byRef();
+    mixed();
+    std::cout << byVal() << ' ' << a << ' ' << b << '\n'; // 30 15 21
+}
+```
+
+### Common Mistakes: Dangling References
+
+<Aside type="caution" title="Dangling Reference UB">
+  Capturing a local variable by `[&]` and letting the lambda outlive that
+  variable creates a **dangling reference**. Invoking the lambda later is{" "}
+  <Term id="ub" /> (Undefined Behavior).
+</Aside>
+
+This commonly happens when returning a lambda from a factory function, storing a callback, or launching a detached `std::thread`:
+
+```cpp
+#include <functional>
+
+std::function<int()> makeBadAdder(int x) {
+    int local = 10;
+    // BUG: `local` is destroyed when `makeBadAdder` returns
+    return [&]() { return x + local; }; // Invoking this is UB!
+}
+
+std::function<int()> makeGoodAdder(int x) {
+    int local = 10;
+    // SAFE: `x` and `local` are copied into the lambda object
+    return [x, local]() { return x + local; };
+}
+```
+
+---
+
+## Layer 2: Systems Internals
+
+### Compiler Lowering (`operator() const`)
+
+C++ has no special runtime mechanism for lambdas. The compiler lowers each lambda expression into a unique, unnamed closure struct (exact type name and member layout are compiler-internal and unspecified). Captured variables become data members, and the body becomes `operator()`:
+
+```cpp
+int factor = 3;
+auto scale = [factor](int v) { return v * factor; };
+```
+
+Conceptually, the compiler generates:
+
+```cpp
+struct __closure_unique {
+    int factor;
+
+    int operator()(int v) const {
+        return v * factor;
+    }
+};
+```
+
+- Because `operator()` is `const` by default, by-value captures cannot be modified inside the body.
+- Adding `mutable` drops the `const` qualifier from `operator()`, permitting writes to the struct's own data members.
+
+### Captureless Lambdas & Raw Function Pointers (`+[](){}`)
+
+A captureless lambda (`[]`) holds no state, so the standard grants it an implicit conversion operator to a raw C function pointer matching its signature:
+
+```cpp
+extern "C" void registerCallback(void (*cb)(int));
+
+int main() {
+    // Implicit conversion to void (*)(int)
+    registerCallback([](int x) { /* ... */ });
+
+    // Unary `+` forces decay to raw function pointer instead of closure type
+    auto fp = +[](int a, int b) { return a + b; }; // int (*)(int, int)
+    return fp(2, 3);
+}
+```
+
+Unary `+` works because a closure type itself has no arithmetic `operator+`, so overload resolution converts the lambda to a function pointer and applies built-in unary `+` to that pointer. Lambdas with any capture cannot convert to a raw function pointer because a C function pointer has no extra slot to carry captured state.
+
+### Generic Lambdas (`auto`) & Template `operator()`
+
+Using `auto` parameters (C++14) or an explicit template parameter list (C++20) does **not** make the closure struct a class template. Instead, the compiler keeps a single closure type and turns `operator()` into a member function template:
+
+```cpp
+// C++14 auto parameter and C++20 explicit template head
+auto add = [](auto a, auto b) { return a + b; };
+auto clampMax = []<typename T>(T val, T hi) { return val > hi ? hi : val; };
+```
+
+Conceptually lowered:
+
+```cpp
+struct __generic_closure {
+    template <typename T1, typename T2>
+    auto operator()(T1 a, T2 b) const {
+        return a + b;
+    }
+};
+```
+
+Because only `operator()` is templated, a single generic lambda object can be stored once and called with `int`, `double`, or `std::string` across different call sites. Note that a captureless generic lambda decays to a function pointer only for a specific specialization (e.g., `int (*fp)(int, int) = add;`), not as an uninstantiated template.

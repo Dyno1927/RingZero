@@ -1,0 +1,148 @@
+---
+title: "std::variant & Type-Safe Unions"
+description: "Plain-English guide to std::variant (C++17), std::visit pattern matching, aligned union layout, and valueless_by_exception."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: Plain-English Guide
+
+A raw C `union` lets multiple types share the same memory, but it does not remember which type you stored last. Reading the wrong member is silent type confusion and <Term id="ub" /> in C++.
+
+`std::variant<Ts...>` (from `<variant>`, C++17) is a **type-safe union**: a variable that holds **exactly one** value from a fixed, compile-time list of types at a time, and remembers which one is active. Unlike class hierarchies with `virtual` functions, it needs no heap allocation and no `vtable`.
+
+### Checking and Reading Safely
+
+- **`std::holds_alternative<T>(v)`**: Returns `true` if `v` currently holds type `T`.
+- **`std::get_if<T>(&v)`**: Takes a pointer to `v` and returns `T*` if `T` is active, or `nullptr` otherwise. This is the safest way to inspect a single alternative without exceptions.
+- **`std::visit(visitor, v)`**: Runs the matching handler for whichever type `v` currently holds. Pair it with the `Overloaded` helper so the compiler enforces that every alternative is handled.
+
+```cpp
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <variant>
+
+// Helper that merges multiple lambdas into one callable object
+template <class... Ts>
+struct Overloaded : Ts...
+{
+    using Ts::operator()...;
+};
+
+struct Ping
+{
+    uint32_t seq;
+};
+
+struct TextMsg
+{
+    std::string body;
+};
+
+struct Disconnect
+{
+    uint8_t reason;
+};
+
+using Message = std::variant<Ping, TextMsg, Disconnect>;
+
+void inspect(const Message& msg)
+{
+    // 1. Check for a specific type safely (non-throwing)
+    if (std::holds_alternative<Ping>(msg))
+    {
+        if (const auto* ping = std::get_if<Ping>(&msg))
+        {
+            std::cout << "Ping seq=" << ping->seq << '\n';
+            return;
+        }
+    }
+
+    // 2. Exhaustive pattern match over all remaining/all cases
+    std::visit(
+        Overloaded{
+            [](const Ping& p) { std::cout << "Ping seq=" << p.seq << '\n'; },
+            [](const TextMsg& t) { std::cout << "Text: " << t.body << '\n'; },
+            [](const Disconnect& d) { std::cout << "Disconnect code=" << +d.reason << '\n'; },
+        },
+        msg);
+}
+
+int main()
+{
+    Message m = Ping{42};
+    inspect(m);
+
+    m = TextMsg{"hello"};
+    inspect(m);
+
+    m = Disconnect{7};
+    inspect(m);
+    return 0;
+}
+```
+
+### Common Mistakes
+
+1. **Calling `std::get<T>(v)` without checking**: If `v` holds a different type, `std::get<T>(v)` throws `std::bad_variant_access` (or calls `std::terminate` if exceptions are disabled). Prefer `std::get_if<T>(&v)` or `std::visit`.
+2. **Forgetting a case in `std::visit`**: `std::visit` must be valid for _every_ type in `Ts...`. Missing a lambda in `Overloaded{...}` fails to compile—which is a feature, not a bug, because adding a new message type immediately flags every unhandled call site.
+3. **Default-constructing with a non-default-constructible first type**: `std::variant<Ts...> v;` default-constructs the **first** type `T0`. If `T0` has no default constructor, put `std::monostate` first as an explicit empty state.
+
+<Aside type="tip">
+  In C++20, `Overloaded` is an aggregate, so Class Template Argument Deduction (CTAD) works without writing a manual deduction guide. In C++17, add `template <class... Ts> Overloaded(Ts...) -> Overloaded<Ts...>;`.
+</Aside>
+
+---
+
+## Layer 2: Systems Internals
+
+### Inline Aligned Storage & Discriminant Layout
+
+`std::variant<Ts...>` stores all alternatives inline inside a single stack/struct buffer—zero heap allocation. Its layout consists of:
+
+1. **Aligned storage buffer**: Size `max(sizeof(Ts)...)`, alignment `max(alignof(Ts)...)`.
+2. **Discriminant index**: Returned by `v.index()` (`0`-based), or `std::variant_npos` when valueless. The exact integer type is implementation-defined; libstdc++ and libc++ choose the smallest unsigned integer able to represent `sizeof...(Ts) + 1` states (`uint8_t` up to 254 alternatives, `uint16_t` up to 65,534, `size_t` beyond).
+3. **Tail padding**: Rounds total size up to a multiple of `max(alignof(Ts)...)`.
+
+```text
+Example: struct Frame { uint64_t id; uint64_t len; }; // 16 B, align 8
+         using Packet = std::variant<uint32_t, Frame, uint8_t>;
+
+std::variant<uint32_t, Frame, uint8_t> — 24 bytes (alignof == 8):
+┌───────────────────────────────────────────────┬──────────┬────────────────────┐
+│ Inline Aligned Storage (16 B, alignas(8))     │ uint8_t  │ tail padding (7 B) │
+│ max(sizeof(Ts)...) = sizeof(Frame)            │ index    │                    │
+└───────────────────────────────────────────────┴──────────┴────────────────────┘
+ 0                                            16 16      17 17                 24
+```
+
+Under the hood, `std::visit` builds a compile-time function-pointer dispatch table (or jump table) indexed by `v.index()`, giving $O(1)$ dispatch without `vtable` pointers inside the variant object itself.
+
+### `valueless_by_exception` & `noexcept` Moves
+
+Unlike Rust `enum`s, a `std::variant` can enter a degenerate empty state where `v.valueless_by_exception()` is `true` and `v.index() == std::variant_npos`.
+
+**How it happens**: Suppose `v` holds `A`, and you replace it with `B` (`v = B(...)` or `v.emplace<B>(...)`). Because `A` and `B` share the same storage buffer, `v` must run `~A()` **before** constructing `B` in place. If constructing `B` throws after `~A()` has already run, the buffer holds neither `A` nor `B`, so `v` records `std::variant_npos`.
+
+```text
+v holds A ──▶ ~A() destroys A ──▶ B construction throws! ──▶ index = std::variant_npos
+```
+
+Calling `std::get` or `std::visit` on a valueless variant throws `std::bad_variant_access`.
+
+**How to prevent it**:
+
+- **Make move constructors `noexcept`**: During `v = B(...)`, if `std::is_nothrow_move_constructible_v<B>` is `true`, the implementation constructs a temporary `B` _first_; if that throws, `A` is untouched. Only once `B` exists does it destroy `A` and move-construct `B` in place (guaranteed not to throw).
+- **Guard critical variants with `static_assert`**:
+
+```cpp
+static_assert(std::is_nothrow_move_constructible_v<Ping>);
+static_assert(std::is_nothrow_move_constructible_v<TextMsg>);
+static_assert(std::is_nothrow_move_constructible_v<Disconnect>);
+```
+
+<Aside type="caution">
+  `v.emplace<B>(args...)` constructs `B` directly inside the buffer without a temporary, so it can still leave `v` valueless if `B(args...)` throws—even when `B`'s move constructor is `noexcept`.
+</Aside>

@@ -1,0 +1,200 @@
+---
+title: "std::span & Contiguous Buffers"
+description: "Plain-English guide to std::span (C++20), passing C arrays/vectors uniformly, subspan slicing, and bounds safety."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+`std::span<T>` (`<span>`, C++20) is a lightweight, non-owning view over any contiguous sequence of objects in memory. It replaces fragile `(T* ptr, std::size_t len)` parameter pairs with a single type that binds uniformly to C arrays, `std::array`, `std::vector`, and raw pointer-length ranges without copying data.
+
+---
+
+## Layer 1: Plain-English Guide
+
+### What `std::span<T>` Is
+
+A `std::span<T>` does not allocate, own, or free memory. It only points to elements that already live somewhere else in contiguous storage:
+
+- `std::vector<T>` or `std::string`
+- `std::array<T, N>`
+- C-style arrays (`T arr[N]`)
+- Raw pointer + length (`std::span{ptr, count}`)
+
+```text
+Caller's storage (owned elsewhere)        std::span<const int>
+┌────┬────┬────┬────┬────┐               ┌───────────┬──────────┐
+│ 10 │ 20 │ 30 │ 40 │ 50 │  ◄────────────┤ data()    │ size()=5 │
+└────┴────┴────┴────┴────┘               └───────────┴──────────┘
+```
+
+Because `std::span` is a view, **`const` applies shallowly** (just like a pointer):
+
+- `std::span<const T>` prevents modifying the viewed elements (use this by default for read-only parameters).
+- `const std::span<T>` only freezes which buffer the span points to; the elements `T` remain mutable.
+
+### Why It Replaces `(const T* ptr, size_t len)` Pairs
+
+C-style `(ptr, len)` parameters break down in three ways:
+
+1. **No unified call site:** Callers must unpack `.data()` and `.size()` manually for vectors, `std::size(arr)` for C arrays, and cannot pass brace-bound views cleanly.
+2. **Easy argument mismatch:** Passing `(ptr, wrong_len)` or swapping two adjacent integer arguments compiles silently and causes out-of-bounds reads (<Term id="ub" />).
+3. **Harder slicing:** Taking a sub-range requires manual pointer arithmetic (`ptr + offset`, `len - offset`) at every call site.
+
+`std::span` bundles the pointer and element count together, deduces the size automatically from containers and C arrays, and supports `.subspan()` slicing in one value parameter. Always pass `std::span` **by value**, not by `const&`.
+
+### Minimal C++20 Example
+
+`processBytes` takes `std::span<const std::byte>` once and accepts a `std::array`, a `std::vector`, a C-style array, and a raw `(ptr, count)` slice identically:
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <iostream>
+#include <span>
+#include <vector>
+
+void processBytes(std::span<const std::byte> bytes) {
+    std::cout << "count=" << bytes.size();
+    if (!bytes.empty()) {
+        std::cout << " first=0x" << std::hex
+                  << std::to_integer<unsigned>(bytes.front()) << std::dec;
+    }
+    std::cout << '\n';
+}
+
+int main() {
+    std::byte cArr[3]{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}};
+    std::array<std::byte, 2> stdArr{std::byte{0xAA}, std::byte{0xBB}};
+    std::vector<std::byte> vec{std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}};
+
+    processBytes(cArr);                  // C array -> span
+    processBytes(stdArr);                // std::array -> span
+    processBytes(vec);                   // std::vector -> span
+    processBytes({vec.data() + 1, 2});   // raw pointer + count
+}
+```
+
+### Slicing with `first`, `last`, and `subspan`
+
+`std::span` slices without allocating or copying:
+
+```cpp
+#include <cstddef>
+#include <span>
+
+void splitFrame(std::span<const std::byte> frame) {
+    if (frame.size() < 4) return;
+    auto header  = frame.first(4);       // bytes [0, 4)
+    auto payload = frame.subspan(4);     // bytes [4, size)
+    auto trailer = frame.last(2);        // last 2 bytes (safe since size >= 4)
+    (void)header; (void)payload; (void)trailer;
+}
+```
+
+<Aside type="caution" title="Slicing Is Unchecked">
+  `first(n)`, `last(n)`, and `subspan(offset, count)` do **not** throw or clamp
+  when `n` or `offset + count` exceeds `size()`. Out-of-range slicing is{" "}
+  <Term id="ub" />. Always validate `size()` before slicing untrusted input.
+</Aside>
+
+### Common Mistakes
+
+1. **Dangling span after `std::vector` reallocation:** Because `std::span` only stores a pointer into the vector's heap buffer, any operation that reallocates (`push_back`, `emplace_back`, `resize`, `reserve`) invalidates the span. Reading it afterward is a use-after-free (<Term id="ub" />). The same applies to returning a `std::span` pointing to a local array or temporary container.
+2. **`operator[]` is unchecked <Term id="ub" />:** `s[i]` performs no bounds check; accessing `i >= s.size()` is <Term id="ub" />. Likewise, calling `front()` or `back()` on an empty span (`s.empty()`) is <Term id="ub" />. Note that C++20 `std::span` has **no** `.at()` member function (`.at()` was only standardized in C++26).
+
+```cpp
+#include <span>
+#include <vector>
+
+std::span<int> badDangling() {
+    std::vector<int> v{1, 2, 3};
+    std::span<int> view = v;
+    v.push_back(4); // May reallocate v's buffer; `view` now dangles (UB if read)
+    return view;    // Also returns view to destroyed local `v` (UB)
+}
+```
+
+---
+
+## Layer 2: Systems Internals
+
+### Dynamic Extent vs. Static Extent
+
+`std::span` takes a second template parameter: `std::span<T, Extent = std::dynamic_extent>`.
+
+| Variant        | Template Signature                               | Typical Size (64-bit) | Runtime Representation             | Compile-Time Bounds Checks            |
+| :------------- | :----------------------------------------------- | :-------------------- | :--------------------------------- | :------------------------------------ |
+| Dynamic extent | `std::span<T>` (`Extent == std::dynamic_extent`) | 16 bytes              | `{ T* ptr; std::size_t size; }`    | No                                    |
+| Static extent  | `std::span<T, N>` (`Extent == N`)                | 8 bytes               | `{ T* ptr; }` (`N` is in the type) | Yes (`first<K>()`, `subspan<O, C>()`) |
+
+Exact object size is implementation-defined, but on 64-bit platforms (`x86_64`, `aarch64`):
+
+- **`std::span<T>` (16 bytes):** Stores pointer + length. Under the System V AMD64 <Term id="abi" />, a 16-byte trivially copyable `{ptr, size}` pair passes in two general-purpose registers (`rdi`, `rsi`), avoiding pointer indirection on function calls.
+- **`std::span<T, N>` (8 bytes):** Omits the runtime length field entirely (typically via template specialization or `[[no_unique_address]]` on an empty extent tag). Passing `std::span<T, N>` costs a single register, yet preserves the compile-time length `N` across function boundaries.
+- **Conversions:** A static-extent span implicitly converts to a dynamic-extent span (`std::span<T, N>` $\to$ `std::span<T>`). Converting dynamic to static requires an explicit constructor (`std::span<T, N>{dyn}`), and is <Term id="ub" /> if `dyn.size() != N`.
+- **Compile-time slicing:** `first<K>()`, `last<K>()`, and `subspan<Offset, Count>()` return static-extent spans and fail to compile (`static_assert` / constrained template) if `K > N` or `Offset + Count > N` when called on a static-extent span.
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <span>
+
+static_assert(sizeof(std::span<int>) == 2 * sizeof(void *));
+static_assert(sizeof(std::span<int, 4>) == sizeof(void *));
+
+void takeFixed4(std::span<const int, 4> s) {
+    auto pair = s.first<2>(); // Returns std::span<const int, 2>, verified at compile time
+    (void)pair;
+}
+
+void demoExtents() {
+    std::array<int, 6> a{1, 2, 3, 4, 5, 6};
+    std::span<const int, 6> fixed{a};
+    takeFixed4(fixed.subspan<1, 4>()); // Static extent preserved: std::span<const int, 4>
+}
+```
+
+### Safe Binary I/O with `std::as_bytes` and `std::as_writable_bytes`
+
+`<span>` provides two helpers for inspecting or mutating the raw object representation of a contiguous buffer without writing `reinterpret_cast<const std::byte*>(...)`:
+
+- `std::as_bytes(std::span<T, E>)` $\to$ returns `std::span<const std::byte, ByteExtent>`
+- `std::as_writable_bytes(std::span<T, E>)` $\to$ returns `std::span<std::byte, ByteExtent>` (constrained on `!std::is_const_v<T>`)
+
+When `E` is a static extent `N`, `ByteExtent` is `N * sizeof(T)`; when `E` is `std::dynamic_extent`, `ByteExtent` is `std::dynamic_extent`.
+
+Accessing object representations through `std::byte` (like `unsigned char`) is explicitly permitted by C++ strict aliasing rules, avoiding the aliasing <Term id="ub" /> of casting unrelated pointer types.
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+std::uint32_t checksumBytes(std::span<const std::uint32_t> words) {
+    std::span<const std::byte> raw = std::as_bytes(words);
+    std::uint32_t acc = 0;
+    for (std::byte b : raw) {
+        acc = (acc * 33u) ^ std::to_integer<std::uint32_t>(b);
+    }
+    return acc;
+}
+
+void zeroBuffer(std::span<std::uint64_t> buf) {
+    for (std::byte &b : std::as_writable_bytes(buf)) {
+        b = std::byte{0};
+    }
+}
+```
+
+<Aside type="danger" title="Raw Byte I/O Rules">
+  `std::as_writable_bytes` only makes byte-level access well-formed from an
+  aliasing standpoint; it does **not** make arbitrary byte patterns valid
+  objects: - Only overwrite objects whose type `T` is **trivially copyable**
+  (for example, overwriting a `std::string` or polymorphic object through
+  `std::as_writable_bytes` corrupts invariants and causes <Term id="ub" />
+  ). - Reading structs with `std::as_bytes` for network or disk I/O still
+  exposes host **endianness** and unspecified **padding bytes**. Serialize
+  fields explicitly for portable wire formats.
+</Aside>

@@ -1,0 +1,142 @@
+---
+title: "std::filesystem: Iteration & Ops"
+description: "Plain-English guide to directory iteration, symlinks, permissions, disk space, and atomic rename."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+`<filesystem>` (C++17, refined in C++20) provides portable directory traversal, file creation/removal, permissions, symlink management, and disk-space queries over OS filesystem APIs. Almost every operation has two overloads: one that throws `std::filesystem::filesystem_error`, and a non-throwing overload taking `std::error_code&`.
+
+---
+
+## Layer 1: Plain-English Guide
+
+### Iterating Directories (`directory_iterator` & `recursive_directory_iterator`)
+
+Use `std::filesystem::directory_iterator` for a single directory level, and `std::filesystem::recursive_directory_iterator` to walk subdirectories depth-first. Neither returns entries in sorted order—the order matches whatever the OS directory stream yields.
+
+| Type / Option                                 | Purpose                                                     | Notes                                                                |
+| :-------------------------------------------- | :---------------------------------------------------------- | :------------------------------------------------------------------- |
+| `directory_iterator`                          | Lists direct children of one directory                      | Skips `.` and `..` automatically                                     |
+| `recursive_directory_iterator`                | Walks subdirectories recursively                            | Exposes `.depth()`, `.pop()`, `.disable_recursion_pending()`         |
+| `directory_options::none`                     | Default behavior                                            | Does not follow directory symlinks; throws/errors on unreadable dirs |
+| `directory_options::skip_permission_denied`   | Silently skips directories lacking read/traverse permission | Essential when scanning `/proc`, `/etc`, or shared system trees      |
+| `directory_options::follow_directory_symlink` | Descends into symlinks that point to directories            | Risk of infinite loops if symlink cycles exist                       |
+
+<Aside type="note" title="Non-Throwing Iteration Requires .increment(ec)">
+  Passing `std::error_code` to the `directory_iterator` constructor only catches
+  errors when **opening** the directory. A plain range-based `for` loop calls
+  `operator++()`, which still throws `std::filesystem::filesystem_error` if an
+  I/O or permission error occurs mid-traversal. Call `it.increment(ec)` in a
+  manual `for` loop for fully exception-free traversal.
+</Aside>
+
+### Creating, Copying, Removing, Permissions & Disk Space
+
+Every mutating or querying free function in `std::filesystem` accepts an optional trailing `std::error_code& ec` parameter:
+
+| Operation                        | Behavior                                                        | Return Value (with `ec`)                                                                   |
+| :------------------------------- | :-------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
+| `create_directories(p, ec)`      | Creates `p` and any missing parent directories (`mkdir -p`)     | `true` if at least one directory was created; `false` if it already existed or failed      |
+| `copy(from, to, opts, ec)`       | Copies files, symlinks, or trees (controlled by `copy_options`) | `void` (`copy_file` returns `bool`)                                                        |
+| `permissions(p, prms, opts, ec)` | Sets/adds/removes `perms` (`owner_read`, `group_write`, etc.)   | `void`; pass `perm_options::nofollow` to avoid following symlinks where supported          |
+| `remove(p, ec)`                  | Deletes one file, symlink, or **empty** directory               | `true` if removed, `false` if nonexistent or error                                         |
+| `remove_all(p, ec)`              | Recursively deletes `p` and its entire subtree (`rm -rf`)       | Count of removed entries (`static_cast<std::uintmax_t>(-1)` on error)                      |
+| `rename(old_p, new_p, ec)`       | Moves or renames a file or directory                            | `void`                                                                                     |
+| `space(p, ec)`                   | Queries filesystem capacity for the volume containing `p`       | `space_info` (`capacity`, `free`, `available` in bytes; `-1` cast to `uintmax_t` on error) |
+
+Note the difference in `space_info`: `free` reports total unallocated bytes on the filesystem, while `available` reports bytes available to non-privileged processes (excluding blocks reserved for `root` on <Term id="posix" /> filesystems).
+
+### Minimal Runnable C++20 Example
+
+This program ensures a directory exists, checks available space on its volume, and lists all regular files in that directory without throwing exceptions:
+
+```cpp
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <system_error>
+
+namespace fs = std::filesystem;
+
+int main() {
+    const fs::path target = ".";
+    std::error_code ec;
+
+    fs::space_info sp = fs::space(target, ec);
+    if (!ec) {
+        std::cout << "Available: " << (sp.available / (1024 * 1024)) << " MiB\n";
+    }
+
+    constexpr auto opts = fs::directory_options::skip_permission_denied;
+    for (fs::directory_iterator it(target, opts, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::directory_entry& entry = *it;
+        if (entry.is_regular_file(ec) && !ec) {
+            std::cout << entry.path().filename().string()
+                      << " (" << entry.file_size(ec) << " bytes)\n";
+        }
+        ec.clear(); // Ignore per-entry stat errors and continue listing
+    }
+
+    if (ec) {
+        std::cerr << "Directory error: " << ec.message() << '\n';
+        return 1;
+    }
+    return 0;
+}
+```
+
+### Common Mistakes
+
+1. **Symlink loops with `follow_directory_symlink`:** Enabling `directory_options::follow_directory_symlink` on `recursive_directory_iterator` does **not** mandate cycle detection in the C++ standard. A symlink pointing to an ancestor directory (`ln -s .. loop`) causes unbounded recursion until path-length limits or file-descriptor exhaustion terminate the walk. Track visited `(st_dev, st_ino)` pairs or avoid `follow_directory_symlink` on untrusted trees.
+2. **Calling `remove_all` on untrusted or empty-resolved paths:** If a variable resolves to `"/"`, `"."`, or a symlink pointing outside a sandbox, `fs::remove_all` deletes the entire reachable tree (Note: `remove_all` deletes the symlink itself if `p` is a symlink, **not** its target, whereas intermediate symlinks inside `p` are followed during path resolution). Always canonicalize and verify a `lexically_relative` prefix check before deleting.
+3. **Dereferencing an invalid or end `directory_iterator`:** Advancing past `end` or dereferencing a default-constructed `directory_iterator` is <Term id="ub" />. Also, concurrent modifications to a directory while iterating yield OS-dependent (implementation-defined) visibility—newly added or deleted entries may or may not appear.
+
+---
+
+## Layer 2: Systems Internals
+
+### `directory_entry` Caching (`d_type` vs. `stat()` Syscalls)
+
+When iterating a directory on <Term id="posix" /> systems, the kernel returns directory entries via `getdents64` / `readdir`, where each `struct dirent` contains the filename, inode number (`d_ino`), and—as a widespread BSD/Linux extension—the file type (`d_type`: `DT_REG`, `DT_DIR`, `DT_LNK`, `DT_UNKNOWN`).
+
+`std::filesystem::directory_entry` caches metadata retrieved during iteration:
+
+```text
+readdir() / getdents64()                lstat() / stat() (extra syscall)
+┌───────────────────────┐               ┌──────────────────────────────┐
+│ name + d_type         │──(DT_REG)────▶│ entry.is_regular_file()      │ 0 extra syscalls
+│                       │──(DT_UNKNOWN)▶│ fallback lstat() / stat()    │ +1 syscall per entry
+└───────────────────────┘               └──────────────────────────────┘
+```
+
+- **Fast path:** Standard library implementations typically populate the `directory_entry`'s cached `file_status` from `d_type` (or Windows `WIN32_FIND_DATA`) during iteration. Calling `entry.is_regular_file()` or `entry.is_directory()` hits that cache with **zero extra syscalls**, whereas calling the free function `fs::is_regular_file(entry.path())` forces a fresh `stat(2)` syscall per file.
+- **When caching misses:** Some filesystems (such as older XFS configurations, FUSE mounts, or network shares) return `DT_UNKNOWN`, forcing an `lstat(2)` fallback. Calling `entry.file_size()` or `entry.last_write_time()` on Linux also triggers a `stat(2)`/`statx(2)` because `dirent` does not carry file sizes or timestamps.
+- **Stale cache:** Cached values in `directory_entry` reflect the moment the directory was read; call `entry.refresh(ec)` if external processes may have changed the file.
+
+### `rename()` Atomicity vs. `EXDEV` Across Mount Points
+
+On <Term id="posix" /> systems, `std::filesystem::rename(old_p, new_p)` maps directly to the `rename(2)` syscall.
+
+- **Same filesystem (atomic):** If `old_p` and `new_p` live on the same mounted filesystem, `rename(2)` updates directory entries inside the kernel while holding directory locks. Readers opening `new_p` see either the complete old file or the complete new file—never a half-written or missing intermediate state. This is the basis for safe config/state updates: write to a temporary file in the **same directory**, `fsync` it, and `rename` over the target.
+- **Across mount points (`EXDEV`):** Kernel `rename(2)` cannot move an inode from one filesystem superblock to another (for example, `/tmp` on `tmpfs` to `/var` on `ext4`). The syscall fails with `EXDEV`, and `std::filesystem::rename` reports `std::errc::cross_device_link`. Unlike the shell `mv` utility, `std::filesystem::rename` does **not** automatically fall back to copy-and-unlink.
+
+### Hard Links vs. Symbolic Links (Inode Reference Counting)
+
+Both `create_hard_link` and `create_symlink` create alternative names for files, but they operate at different layers of the filesystem:
+
+```text
+Hard Link (same inode, same volume)          Symbolic Link (separate inode, path string)
+┌─────────────┐                              ┌─────────────┐
+│ dir: a.txt  │──┐                           │ dir: link   │──▶ Inode #88 (S_IFLNK)
+└─────────────┘  ▼                           └─────────────┘    payload: "../a.txt"
+                 Inode #42 (st_nlink = 2)                              │
+┌─────────────┐  ▲  data blocks ──▶ [...]                              ▼
+│ dir: b.txt  │──┘                           ┌─────────────┐    resolved by VFS
+└─────────────┘                              │ dir: a.txt  │──▶ Inode #42
+                                             └─────────────┘
+```
+
+- **Hard links (`fs::create_hard_link`):** Add a new directory entry pointing directly to the target's existing inode number and increment the inode's link count (`st_nlink`). There is no "original" vs. "copy"—removing `a.txt` only decrements `st_nlink`; the kernel reclaims the inode and data blocks only when `st_nlink == 0` **and** no process holds an open file descriptor to it. Hard links cannot span mount points, and <Term id="posix" /> forbids user-space hard links to directories to keep the directory graph acyclic.
+- **Symbolic links (`fs::create_symlink` / `fs::create_directory_symlink`):** Allocate a distinct inode whose payload is simply the target path string. Symlinks can cross filesystems, target directories, and become dangling if the target is removed. `lstat` / `fs::symlink_status` inspects the link inode itself, while `stat` / `fs::status` follows the link to the target inode. (On Windows, creating symlinks may require Developer Mode or elevated privileges, whereas <Term id="posix" /> permits unprivileged symlink creation.)
