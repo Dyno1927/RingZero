@@ -1,0 +1,141 @@
+---
+title: "<charconv> & Zero-Alloc Parsing"
+description: "Plain-English guide to std::to_chars and std::from_chars for fast, locale-independent, zero-allocation numeric conversion."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+`<charconv>` (C++17) provides `std::from_chars` and `std::to_chars` for converting between numbers and text with **zero heap allocations, no locale overhead, and no exceptions**. It is the fastest standard way to parse and serialize numbers in C++.
+
+---
+
+## Layer 1: Plain-English Guide
+
+### What `<charconv>` Is
+
+Older C++ and C conversion APIs carry hidden runtime costs:
+
+- **`std::stoi` / `std::stod`:** Require a null-terminated `std::string` (often forcing a heap allocation), inspect the global C locale, and throw exceptions (`std::invalid_argument`, `std::out_of_range`) on bad input.
+- **`snprintf` / `std::stringstream`:** Consult `std::locale` formatting rules (decimal separators, thousands grouping) on every call, acquire locks or allocate internally, and in `snprintf`'s case rely on unchecked variadic format strings.
+
+`<charconv>` strips all of that away:
+
+- **Zero heap allocations:** You supply the input range `[first, last)` or output buffer `[first, last)`.
+- **Locale-independent:** Always uses the `"C"` locale rules (ASCII digits, `'.'` as the decimal point)—no global state lookups.
+- **No exceptions on conversion failure:** Errors are returned as a `std::errc` value alongside a pointer.
+- **Exact round-trip guarantees:** Shortest-form `std::to_chars` for floating-point types produces the fewest digits needed so `std::from_chars` recovers the exact original value.
+
+### `std::from_chars` and `std::to_chars`
+
+Both functions operate on half-open `char` pointer ranges `[first, last)`:
+
+```cpp
+// Text -> Number (integers: base 2..36; floats: std::chars_format)
+std::from_chars_result from_chars(const char* first, const char* last,
+                                  int& value, int base = 10);
+
+// Number -> Text (integers and floating-point types)
+std::to_chars_result to_chars(char* first, char* last, int value, int base = 10);
+```
+
+- `std::from_chars(first, last, value)` parses characters starting at `first` up to (but not including) `last` and writes the result into `value`. On failure, `value` is left **unmodified**.
+- `std::to_chars(first, last, value)` formats `value` into `[first, last)` without writing a trailing `'\0'`. Use `std::string_view(buf, res.ptr - buf)` to view the output safely.
+
+<Aside type="note" title="No 0x or 0b Prefix Handling">
+  `std::from_chars` does **not** strip `"0x"` or `"0b"` prefixes even when
+  `base` is `16` or `2` (or `"0"` for octal). For `"0x1A"`, parsing stops at
+  `'x'` after reading `0`. Slice past the prefix before calling `from_chars`.
+</Aside>
+
+### Minimal Runnable C++20 Example
+
+```cpp
+#include <charconv>
+#include <iostream>
+#include <string_view>
+#include <system_error>
+
+int main() {
+    // 1. Parse an integer from a non-null-terminated string_view
+    std::string_view input = "4291px";
+    int width = 0;
+    auto [parseEnd, parseErr] =
+        std::from_chars(input.data(), input.data() + input.size(), width);
+
+    if (parseErr == std::errc{}) {
+        std::string_view unit(parseEnd, input.data() + input.size());
+        std::cout << "Parsed: " << width << ", trailing: " << unit << '\n';
+    }
+
+    // 2. Format a double into a stack-allocated char[] buffer
+    char buf[64];
+    double latencyMs = 12.375;
+    auto [writeEnd, writeErr] =
+        std::to_chars(buf, buf + sizeof(buf), latencyMs);
+
+    if (writeErr == std::errc{}) {
+        std::string_view formatted(buf, writeEnd);
+        std::cout << "Formatted: " << formatted << '\n';
+    }
+}
+```
+
+### Common Mistakes
+
+1. **Expecting `from_chars` to skip leading whitespace or require `'\0'`:** Unlike `strtol` or `std::stoi`, `std::from_chars` does **not** skip spaces, tabs, or newlines. If `*first == ' '`, parsing fails immediately with `std::errc::invalid_argument`. It also never reads past `last`, so slices from a `std::string_view` or network buffer need no null terminator.
+2. **Forgetting to check `ec == std::errc{}`:** In C++20, `from_chars_result` and `to_chars_result` do not convert to `bool`. Ignoring `ec` silently leaves `value` untouched on parse failure or reads an incomplete/unspecified buffer when `to_chars` returns `std::errc::value_too_large`.
+3. **Passing `buf` to C-string APIs after `to_chars`:** `std::to_chars` does **not** append `'\0'`. Passing `buf` directly to `puts` or `std::strlen` without checking space and writing `*writeEnd = '\0'` reads out of bounds (<Term id="ub" />).
+
+---
+
+## Layer 2: Systems Internals
+
+### Result Structs and Partial-Parse Detection
+
+Both functions return a lightweight two-field aggregate (`ptr` + `ec`) that fits cleanly in two CPU registers:
+
+```cpp
+struct from_chars_result {
+    const char* ptr;
+    std::errc ec;
+};
+
+struct to_chars_result {
+    char* ptr;
+    std::errc ec;
+};
+```
+
+Each field encodes a distinct state:
+
+| Function | Condition | `ptr` | `ec` | Destination |
+| :--- | :--- | :--- | :--- | :--- |
+| `from_chars` | Full or partial match | First unconsumed char | `std::errc{}` | Updated with parsed value |
+| `from_chars` | No matching digits | `first` | `std::errc::invalid_argument` | Unmodified |
+| `from_chars` | Overflow / underflow | First unconsumed char | `std::errc::result_out_of_range` | Unmodified |
+| `to_chars` | Success | One past last written byte | `std::errc{}` | Contains formatted characters |
+| `to_chars` | Buffer too small | `last` | `std::errc::value_too_large` | Unspecified contents |
+
+Because `from_chars` stops at the first character that cannot belong to the number (such as `'p'` in `"4291px"` or `' '` in `"123 abc"`), `ec == std::errc{}` **does not** mean the entire input range was consumed. For strict whole-token parsing (e.g., config files or CLI flags), check **both**:
+
+```cpp
+bool parseExactInt(std::string_view sv, int &out) {
+    const char *last = sv.data() + sv.size();
+    auto [ptr, ec] = std::from_chars(sv.data(), last, out);
+    return ec == std::errc{} && ptr == last;
+}
+```
+
+When `ptr != last` and `ec == std::errc{}`, a valid prefix was parsed and `ptr` marks the exact boundary where trailing garbage or the next token begins—ideal for zero-copy tokenizers.
+
+### Shortest-Roundtrip Float Formatting: Ryu and Dragonbox
+
+Historically, converting an IEEE 754 `double` to its shortest decimal representation (Dragon4, Grisu3) required big-integer heap allocations or slow fallback paths for edge cases.
+
+Modern `<charconv>` implementations achieve **constant-space, guaranteed-shortest round-trip** formatting (`std::to_chars(first, last, doubleVal)` without an explicit precision) using fixed-width 128-bit integer arithmetic and precomputed power-of-5 lookup tables:
+
+- **Ryu (Ulf Adams, 2018):** Converts the binary floating-point significand and exponent `(m, e)` into decimal digits via precomputed 128-bit reciprocal multipliers for $5^k$ and computes the exact midpoint interval $[v^-, v^+]$ around $v$ so the shortest decimal string inside that interval is chosen in a single pass with no heap allocation. Used in MSVC STL and GCC's `libstdc++` (which also incorporates fast-path optimizations for common ranges).
+- **Dragonbox (Junekey Jeon, 2020):** Refines Ryu by replacing general division-by-10 loops and interval checks with direct floor-log calculations and compressed 128-bit table lookups, avoiding branches in the common path.
+
+The exact algorithm inside `std::to_chars` is an implementation detail of the standard library, but the C++ standard mandates the observable guarantee for the shortest-form overload: formatting any finite floating-point value and parsing the output back with `std::from_chars` produces the **exact same bit representation** in as few decimal digits as possible.

@@ -1,0 +1,163 @@
+---
+title: "std::string & SSO Internals"
+description: "Plain-English guide to std::string, capacity vs size, avoiding copies, and Small String Optimization (SSO) memory layout."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: Plain-English Guide
+
+### What `std::string` Is
+
+`std::string` (`<string>`, alias for `std::basic_string<char>`) is an **owning, dynamically resizable, contiguous, null-terminated text buffer**. Unlike a raw `char[]` or `std::string_view`, it manages its own storage, grows automatically when you append characters, and frees its heap memory (if any) when destroyed.
+
+Since C++11, `std::string` is guaranteed to keep a trailing `'\0'` at `s[s.size()]`, so `.c_str()` and `.data()` always return a null-terminated `const char*` safe for C APIs. It can also store embedded `'\0'` bytes internally because its length is tracked separately from the null terminator.
+
+### Core Operations
+
+| Member | What It Does | Complexity / Allocation |
+| :--- | :--- | :--- |
+| `size()` / `length()` | Number of `char`s stored (excluding trailing `'\0'`) | $O(1)$, no allocation |
+| `capacity()` | Max `char`s current buffer holds before reallocating | $O(1)$, no allocation |
+| `reserve(n)` | Ensures `capacity() >= n`; never shrinks (C++20) | $O(n)$ if growing, else no-op |
+| `append(...)` | Appends text/chars in place (grows geometrically) | Amortized $O(k)$ for $k$ chars |
+| `c_str()` | Returns `const char*` to null-terminated buffer | $O(1)$, no allocation |
+| `starts_with(x)` / `ends_with(x)` | Prefix/suffix check (C++20, takes `string_view`, `const char*`, or `char`) | $O(|x|)$, zero allocation |
+
+### Minimal Runnable C++20 Example
+
+```cpp
+#include <cstdio>
+#include <iostream>
+#include <string>
+
+int main() {
+    std::string path;
+    path.reserve(64); // Pre-allocate once if final length is roughly known
+
+    path.append("/var/log/");
+    path.append("app");
+    path.append(".log");
+
+    std::cout << "path=" << path
+              << " size=" << path.size()
+              << " cap=" << path.capacity() << '\n';
+
+    if (path.starts_with("/var/") && path.ends_with(".log")) {
+        std::puts(path.c_str()); // Null-terminated C string
+    }
+}
+```
+
+### Common Mistakes
+
+1. **Out-of-bounds `operator[]` is <Term id="ub" />**: `s[i]` performs no bounds check. Reading `s[i]` is only valid for `i <= s.size()` (where `s[s.size()]` is `'\0'`), and writing `s[i]` is only valid for `i < s.size()`. Use `s.at(i)` when you want bounds checking (`std::out_of_range`), or check `i < s.size()` first.
+
+```cpp
+#include <string>
+
+char unsafeLast(const std::string& s) {
+    // UB if s is empty: s.size() - 1 wraps to SIZE_MAX.
+    // return s[s.size() - 1];
+
+    if (s.empty()) return '\0';
+    return s.back(); // Safe once non-empty is checked
+}
+```
+
+2. **Concatenating in loops without `reserve()` (or using `s = s + chunk`)**: `s = s + chunk` builds a new temporary `std::string` on every iteration, copying the entire prefix over and over ($O(n^2)$). Even `s += chunk` or `s.append(chunk)` triggers repeated heap reallocations and copies as the string grows past its inline buffer unless you call `reserve()` up front.
+
+```cpp
+#include <string>
+#include <vector>
+
+std::string joinSlow(const std::vector<std::string>& parts) {
+    std::string out;
+    for (const auto& p : parts) {
+        out = out + p; // Allocates and copies `out` every iteration
+    }
+    return out;
+}
+
+std::string joinFast(const std::vector<std::string>& parts) {
+    std::size_t total = 0;
+    for (const auto& p : parts) total += p.size();
+
+    std::string out;
+    out.reserve(total); // At most 1 heap allocation
+    for (const auto& p : parts) out.append(p);
+    return out;
+}
+```
+
+<Aside type="tip" title="Avoid Temporary Allocations">
+  Prefer `s.append(x)` or `s += x` over `s = s + x`, and call `s.reserve(n)`
+  before building large strings in a loop.
+</Aside>
+
+---
+
+## Layer 2: Systems Internals
+
+### <Term id="sso" /> Memory Layout (`libstdc++` vs. `libc++`)
+
+Small strings (error codes, JSON keys, short identifiers) dominate real programs. Instead of calling `malloc` for a 5-byte string, standard libraries store short strings **inline inside the `std::string` object itself**. On 64-bit little-endian targets, the two major Unix standard libraries make different layout trade-offs:
+
+```text
+libstdc++ (GCC, 64-bit) — sizeof(std::string) == 32, max 15 inline chars:
+┌──────────────────────┬──────────────────────┬────────────────────────────────┐
+│ char* _M_p (8 B)     │ size_t _M_length(8B) │ union (16 B):                  │
+│ -> &_M_local_buf[0]  │                      │   char _M_local_buf[16]        │
+│    or heap buffer    │                      │   OR size_t _M_allocated_cap   │
+└──────────────────────┴──────────────────────┴────────────────────────────────┘
+
+libc++ (Clang, 64-bit little-endian) — sizeof(std::string) == 24, max 22 inline chars:
+Short mode (is_long bit == 0):
+┌──────────────────────────────────────────────────────────┬───────────────────┐
+│ char __data_[23] (22 chars + '\0')                       │ uint8_t __size_   │
+│                                                          │ (7-bit len + tag) │
+└──────────────────────────────────────────────────────────┴───────────────────┘
+Long mode (is_long bit == 1):
+┌──────────────────────┬──────────────────────┬────────────────────────────────┐
+│ char* __data_ (8 B)  │ size_t __size_ (8 B) │ size_t __cap_ (8 B, + tag bit) │
+└──────────────────────┴──────────────────────┴────────────────────────────────┘
+```
+
+- **`libstdc++` (32 bytes, 15-char inline)**: `_M_p` always points directly to the active character buffer—either its own `_M_local_buf` (`15` chars + `'\0'`) or a heap allocation. `data()` and `size()` are branchless reads (`_M_p` and `_M_string_length`), at the cost of a 32-byte object and a slightly smaller inline buffer.
+- **`libc++` (24 bytes, 22-char inline)**: Packs a 1-bit `is_long` tag into the 24-byte `union`. Short strings use 23 bytes for characters (`22` chars + `'\0'`) and 1 byte for the shifted length. `sizeof(std::string)` drops to 24 bytes and fits 22 inline chars, at the cost of a branch + bit-mask in `data()` and `size()` to check short vs. long mode.
+
+### Why Moving an SSO `std::string` Invalidates Pointers, Iterators, and `string_view`s
+
+When a `std::string` is in **heap mode**, moving it transfers ownership of the heap pointer to the destination and leaves the source empty. When a `std::string` is in **<Term id="sso" /> mode**, there is no heap pointer to steal—the characters live inside the source object's own stack/struct footprint:
+
+1. Moving `src` into `dst` **copies** the inline characters from `src`'s inline buffer into `dst`'s inline buffer (and in `libstdc++`, sets `dst._M_p = dst._M_local_buf`).
+2. `src` is reset to an empty string (`src[0] = '\0'`, `size = 0`).
+3. Every pointer, iterator, reference, or `std::string_view` created from `src` before the move **still points at `src`'s old inline address**—not `dst`.
+
+```cpp
+#include <string>
+#include <string_view>
+
+void ssoMoveTrap() {
+    std::string src = "short";       // Stored inline inside `src` (SSO)
+    std::string_view view = src;     // Points into `src`'s inline buffer
+    const char* ptr = src.data();    // Also points into `src`'s inline buffer
+
+    std::string dst = std::move(src);
+    // `dst` now holds "short" in `dst`'s own inline buffer.
+    // `src` is now empty; `view` and `ptr` point into `src` (now empty/dead),
+    // NOT `dst`. Using them as a view of `dst` is wrong, and once `src`
+    // leaves scope, dereferencing them is UB.
+    (void)view;
+    (void)ptr;
+    (void)dst;
+}
+```
+
+<Aside type="danger" title="Never Keep Views Across a Move">
+  Moving a `std::string` invalidates pointers, references, iterators, and{" "}
+  `std::string_view`s pointing into it—especially in <Term id="sso" /> mode,
+  where the characters physically relocate to the destination object's inline
+  buffer. Re-acquire views from `dst` after the move.
+</Aside>

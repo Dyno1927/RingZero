@@ -1,0 +1,143 @@
+---
+title: "<execution> & Parallel Algorithms"
+description: "Plain-English guide to C++17 execution policies (seq, par, par_unseq, unseq), std::reduce, and parallel data-race hazards."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+The `<execution>` header (C++17, extended in C++20) defines **execution policies** in `namespace std::execution`. Passing a policy as the first argument to supported `<algorithm>` and `<numeric>` functions lets the standard library split work across CPU cores and <Term id="simd" /> vector lanes automatically—without manually spawning `std::thread` pools.
+
+---
+
+## Layer 1: Plain-English Guide
+
+### Passing an Execution Policy
+
+Standard algorithms default to single-threaded sequential execution. To opt into parallel execution, pass a policy tag (such as `std::execution::par`) as the first argument:
+
+```cpp
+#include <algorithm>
+#include <execution>
+#include <vector>
+
+void sortAndDouble(std::vector<int>& v) {
+    std::sort(std::execution::par, v.begin(), v.end());
+    std::transform(std::execution::par, v.begin(), v.end(), v.begin(),
+                   [](int x) { return x * 2; });
+}
+```
+
+Parallel overloads generally require **forward iterators** (or stronger, such as random-access iterators for `std::sort`) so the runtime can split the range across workers; single-pass input iterators are not supported.
+
+### The Four Execution Policies
+
+| Policy (`std::execution::`) | Multiple Threads | Interleaved / <Term id="simd" /> | Since | Typical Use Case |
+| :-------------------------- | :--------------- | :------------------------------- | :---- | :--------------- |
+| `seq`                       | No               | No                               | C++17 | Explicit sequential baseline |
+| `par`                       | Yes              | No                               | C++17 | Coarse tasks that may lock a `std::mutex` |
+| `par_unseq`                 | Yes              | Yes                              | C++17 | Pure math/data transforms across cores + vector lanes |
+| `unseq`                     | No               | Yes                              | C++20 | Single-thread <Term id="simd" /> vectorization without thread overhead |
+
+### `std::reduce` vs `std::accumulate`
+
+`std::accumulate` (`<numeric>`) has no execution-policy overload because it folds elements **strictly left-to-right** on one thread. `std::reduce` (C++17, `<numeric>`) drops that ordering constraint so partial sums can be computed in parallel and merged in a tree:
+
+```cpp
+#include <execution>
+#include <numeric>
+#include <vector>
+
+double parallelSum(const std::vector<double>& values) {
+    return std::reduce(std::execution::par_unseq, values.begin(), values.end(), 0.0);
+}
+```
+
+- **Order requirement:** `std::reduce` requires its binary operation to be both **associative** and **commutative**; otherwise, the result is non-deterministic (and floating-point rounding may vary slightly from `std::accumulate`).
+- **Default identity:** `std::reduce(first, last)` omits the initial value and defaults to value-initializing `value_type{}` (`0` for `int`).
+
+### Minimal Runnable C++20 Example
+
+This example sorts a vector in parallel, squares each element with `par_unseq` into a pre-sized output buffer, and sums the squares with `std::reduce`:
+
+```cpp
+#include <algorithm>
+#include <execution>
+#include <iostream>
+#include <numeric>
+#include <vector>
+
+int main() {
+    std::vector<int> nums{5, 2, 9, 1, 7, 3};
+    std::vector<int> squared(nums.size());
+
+    std::sort(std::execution::par, nums.begin(), nums.end());
+    std::transform(std::execution::par_unseq, nums.begin(), nums.end(),
+                   squared.begin(), [](int x) { return x * x; });
+
+    int total = std::reduce(std::execution::par, squared.begin(), squared.end(), 0);
+    std::cout << "Sum of squares: " << total << '\n';
+}
+```
+
+### Common Mistakes
+
+1. **Pushing into a shared `std::vector` inside `par`:** Calling `out.push_back(...)` from a `std::for_each(std::execution::par, ...)` callback causes concurrent threads to mutate the vector's size and buffer without synchronization. That is a data race and <Term id="ub" />. Pre-allocate `out` to `in.size()` and write to disjoint indices via `std::transform`.
+2. **Locking a `std::mutex` inside `par_unseq` or `unseq`:** Under `par_unseq` and `unseq`, multiple iterations may be interleaved on the **same thread** (or packed into <Term id="simd" /> lanes). If iteration A acquires a non-recursive `std::mutex` and iteration B on that same thread blocks waiting for it, the thread **self-deadlocks**. Standard library rules forbid vectorization-unsafe functions (including `std::mutex::lock`) inside `par_unseq`/`unseq` (<Term id="ub" />).
+
+```cpp
+#include <algorithm>
+#include <execution>
+#include <mutex>
+#include <vector>
+
+void brokenExamples(const std::vector<int>& in) {
+    std::vector<int> out;
+    // UB (data race): multiple threads mutate `out` concurrently
+    std::for_each(std::execution::par, in.begin(), in.end(),
+                  [&](int x) { out.push_back(x * 2); });
+
+    std::mutex mtx;
+    int sum = 0;
+    // UB / self-deadlock: mutex lock inside `par_unseq` is forbidden
+    std::for_each(std::execution::par_unseq, in.begin(), in.end(),
+                  [&](int x) {
+                      std::lock_guard<std::mutex> lock(mtx);
+                      sum += x;
+                  });
+}
+```
+
+---
+
+## Layer 2: Systems Internals
+
+### Thread-Pool Scheduling & <Term id="simd" /> Vectorization
+
+Execution policies separate **concurrency permissions** from the underlying scheduler, which is implementation-defined:
+
+- **Thread-pool dispatch (`par`, `par_unseq`):** The library partitions the range into chunks (random-access iterators split in $O(1)$ arithmetic) and submits tasks to an internal work-stealing thread pool:
+  - **Linux (`libstdc++`):** delegates parallel execution to **Intel oneTBB**, requiring `-ltbb` at link time (e.g., `g++ -std=c++20 -O2 main.cpp -ltbb`).
+  - **Windows (MSVC STL):** delegates to the **Win32 Threadpool** (`Threadpoolapiset.h`), requiring no extra link flag.
+- **<Term id="simd" /> vectorization (`unseq`, `par_unseq`):** Granting unsequenced permission tells the compiler and runtime that loop iterations on a single thread have no cross-iteration ordering or lock dependencies, enabling vector registers (SSE/AVX/NEON) to process multiple elements per instruction.
+
+<Aside type="note" title="Sequential Fallback Is Legal">
+  The C++ standard grants permission to parallelize or vectorize; it does not
+  mandate spawning threads. On small ranges, single-core targets, or standard
+  libraries without an enabled backend, `par` and `par_unseq` may legally run
+  sequentially.
+</Aside>
+
+### `std::terminate()` on Uncaught Exceptions
+
+When an element-access function (predicate, comparator, or transform lambda) exits via an **uncaught exception** inside an algorithm invoked with any standard execution policy (`seq`, `par`, `par_unseq`, or `unseq`), the standard requires the algorithm to call `std::terminate()` immediately rather than propagating the exception out to the caller.
+
+```text
+Sequential std::sort(begin, end)
+  └─ comparator throws -> stack unwinds -> caller catch(...) handles it
+
+Parallel std::sort(std::execution::par, begin, end)
+  └─ comparator throws -> std::terminate() (no cross-thread exception merge)
+```
+
+Even `std::execution::seq` follows this rule so code remains drop-in interchangeable across policy tags. (By contrast, if the parallel runtime itself fails to allocate internal scheduling buffers, the algorithm is permitted to throw `std::bad_alloc`.)

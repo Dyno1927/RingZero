@@ -1,0 +1,212 @@
+---
+title: "<format> & Type-Safe Formatting"
+description: "Plain-English guide to std::format (C++20), format specifiers, std::format_to, and custom std::formatter specializations."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+`std::format` (`<format>`, C++20) brings Python-style `{}` string formatting to C++ with **compile-time type checking**. It replaces `printf` format-string vulnerabilities and verbose `std::ostream` manipulator chains (`std::hex`, `std::setprecision`) with a single, concise syntax.
+
+---
+
+## Layer 1: Plain-English Guide
+
+### What `std::format` Is
+
+`printf` relies on matching `%` specifiers (`%d`, `%s`, `%f`) to variadic arguments at runtime—if they disagree, the program hits <Term id="ub" /> (stack reads, crashes, or memory leaks). `std::ostream` is type-safe, but stateful manipulators leak formatting state across subsequent outputs and allocate heavily.
+
+`std::format` solves both:
+
+- **Positional or automatic placeholders:** `{}` deduces the argument's type automatically; `{0}` and `{1}` reference arguments explicitly by index.
+- **Compile-time safety:** Mismatched specifiers or wrong argument counts fail to compile instead of crashing at runtime.
+- **Stateless:** Formatting one value in hex never changes how the next value prints.
+- **Escaping braces:** Use `{{` and `}}` to emit literal `{` and `}` characters.
+
+### Common Format Specifiers
+
+Inside `{...}`, a colon `:` introduces an optional format specification (`[fill][align][sign][#][0][width][.precision][type]`):
+
+| Specifier | Meaning | Example Input | Output |
+| :--- | :--- | :--- | :--- |
+| `{}` | Default formatting | `42` | `"42"` |
+| `{:x}` / `{:#x}` | Lowercase hex / with `0x` prefix | `255` | `"ff"` / `"0xff"` |
+| `{:08X}` | Uppercase hex, zero-padded to width 8 | `0x1a` | `"0000001A"` |
+| `{:.2f}` | Fixed-point float, 2 decimal places | `3.14159` | `"3.14"` |
+| `{:>10}` | Right-aligned in a 10-char field | `"hi"` | `"        hi"` |
+| `{:*^8}` | Center-aligned, `*` fill, width 8 | `"ok"` | `"***ok***"` |
+
+### Writing into Existing Buffers with `std::format_to`
+
+`std::format(...)` always allocates and returns a new `std::string`. When you already have a `std::string` or `std::vector<char>` buffer you want to append to—or a pre-allocated output range—use `std::format_to(outIt, fmt, args...)`:
+
+- Pass `std::back_inserter(buf)` to append directly into an existing `std::string` or `std::vector<char>` without creating a temporary string.
+- Pass a `char*` pointer to write directly into a raw buffer (returns the `char*` one past the last written byte).
+
+<Aside type="caution" title="std::format_to Does Not Bounds-Check or Null-Terminate">
+  Writing past the end of a raw `char*` array with `std::format_to` is{" "}
+  <Term id="ub" />. It also does **not** write a trailing `'\0'`. For fixed-size
+  arrays, use `std::format_to_n` (covered in Layer 2).
+</Aside>
+
+### Minimal Runnable C++20 Example
+
+```cpp
+#include <format>
+#include <iostream>
+#include <iterator>
+#include <string>
+
+int main() {
+    int code = 404;
+    double latencyMs = 12.3456;
+
+    // Allocates a formatted std::string
+    std::string msg = std::format("status={} hex={:#x} time={:.2f}ms",
+                                  code, code, latencyMs);
+    std::cout << msg << '\n';
+
+    // Right-aligned table row
+    std::cout << std::format("|{:>10}|{:>8}|\n", "node-a", 98);
+
+    // Appends directly into an existing buffer without a temporary std::string
+    std::string logLine = "[INFO] ";
+    std::format_to(std::back_inserter(logLine), "id={0} retry={0}", 7);
+    std::cout << logLine << '\n';
+}
+```
+
+### Common Mistakes
+
+1. **Passing a runtime string to `std::format`:**
+
+```cpp
+#include <format>
+#include <string>
+
+void logBad(const std::string &userFmt, int val) {
+    // Compile error: `userFmt` is not a compile-time constant expression
+    // auto s = std::format(userFmt, val);
+
+    // Correct for runtime format strings: std::vformat + std::make_format_args
+    auto s = std::vformat(userFmt, std::make_format_args(val));
+    (void)s;
+}
+```
+
+`std::format` rejects non-constant format strings so untrusted input cannot trigger format-string mismatches silently. When you genuinely need a runtime format string (e.g., localized templates), use `std::vformat`, and note that invalid format strings then throw `std::format_error` at runtime. In C++20, `std::make_format_args` requires lvalue arguments (named variables, not temporaries like `val + 1`).
+
+2. **Expecting a `'\0'` terminator from `std::format_to`:** Unlike `snprintf`, `std::format_to` only writes the formatted characters. Passing the destination buffer to C functions like `puts` or `strlen` without manually writing `'\0'` reads out of bounds (<Term id="ub" />).
+
+---
+
+## Layer 2: Systems Internals
+
+### Compile-Time Checking via `consteval`
+
+`std::format` does not rely on compiler-specific `[[gnu::format]]` attributes. Instead, its signature takes `std::format_string<Args...>` (an alias for `std::basic_format_string<char, std::type_identity_t<Args>...>`):
+
+```cpp
+template <class... Args>
+std::string format(std::format_string<Args...> fmt, Args &&...args);
+```
+
+Two mechanisms make the check work in pure standard C++20:
+
+1. **`std::type_identity_t<Args>`:** Blocks template argument deduction from the format string parameter, so `Args...` are deduced strictly from the value arguments first.
+2. **`consteval` constructor:** `std::basic_format_string`'s converting constructor from `const char*` / `std::string_view` is declared `consteval`. At every call site, the compiler evaluates the format-string parser at compile time against the exact `Args...` types.
+
+If the string has an unclosed `{`, too few arguments, or an incompatible specifier (such as `std::format("{:.2f}", 42)` where `int` has no floating-point precision), the parser hits a non-constant expression (`throw std::format_error(...)` inside `consteval`), which forces a hard compile error with zero runtime cost.
+
+### Zero-Allocation Stack Buffers with `std::format_to_n`
+
+In hot paths, interrupt-safe logging, or allocation-free subsystems, `std::format` is unsuitable because it returns a heap-allocated `std::string` (when exceeding SSO). `std::format_to_n` writes at most `n` characters to an output iterator and never allocates:
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <format>
+#include <iostream>
+
+int main() {
+    std::array<char, 32> buf{};
+
+    // Reserve 1 byte for manual null termination
+    auto res = std::format_to_n(buf.data(), buf.size() - 1,
+                                "addr={:#010x} port={}", 0x7f000001u, 8080);
+
+    // res.out points one past the last written byte (safe within buf)
+    *res.out = '\0';
+
+    // res.size is the total characters that WOULD have been written (like snprintf)
+    bool truncated = static_cast<std::size_t>(res.size) >= buf.size();
+
+    std::cout << buf.data() << " (truncated=" << truncated << ")\n";
+}
+```
+
+Key properties of `std::format_to_n_result<OutputIt>`:
+
+- **`.out`:** Iterator pointing one past the last character actually written (at most `first + max(0, n)`).
+- **`.size`:** Signed difference type reporting the full untruncated character count—check `res.size > n` to detect truncation without guessing buffer sizes.
+- **Pre-sizing:** If you must allocate exactly once for an unknown length, `std::formatted_size(fmt, args...)` computes the exact character count first so a `std::string` or `std::vector<char>` can `.resize()` once before calling `std::format_to`.
+
+### Writing a Custom `std::formatter<T>`
+
+To make a user-defined type work with `std::format`, specialize `std::formatter<T>` in namespace `std`. A specialization needs two member functions:
+
+1. **`constexpr auto parse(std::format_parse_context& ctx)`:** Parses any format specifiers between `:` and `}`. Because `parse` is `constexpr`, throwing `std::format_error` on an invalid specifier triggers a compile-time error for `std::format`. Return an iterator to the closing `'}'` (or `ctx.end()` if empty).
+2. **`auto format(const T& val, std::format_context& ctx) const`:** Formats `val` using `std::format_to(ctx.out(), ...)` and returns the updated output iterator. Mark `format` as `const`—standard formatter concepts require `const`-invocability.
+
+```cpp
+#include <cstdint>
+#include <format>
+#include <iostream>
+
+struct Color {
+    std::uint8_t r;
+    std::uint8_t g;
+    std::uint8_t b;
+};
+
+template <>
+struct std::formatter<Color> {
+    bool hexMode = false;
+
+    constexpr auto parse(std::format_parse_context &ctx) {
+        auto it = ctx.begin();
+        if (it != ctx.end() && *it != '}') {
+            if (*it == 'x') {
+                hexMode = true;
+                ++it;
+            } else {
+                throw std::format_error("invalid Color format specifier");
+            }
+        }
+        if (it != ctx.end() && *it != '}') {
+            throw std::format_error("unexpected trailing specifier for Color");
+        }
+        return it;
+    }
+
+    auto format(const Color &c, std::format_context &ctx) const {
+        if (hexMode) {
+            return std::format_to(ctx.out(), "#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        }
+        return std::format_to(ctx.out(), "rgb({}, {}, {})", c.r, c.g, c.b);
+    }
+};
+
+int main() {
+    Color accent{255, 128, 16};
+    std::cout << std::format("default={} hex={:x}\n", accent, accent);
+    // Output: default=rgb(255, 128, 16) hex=#ff8010
+}
+```
+
+<Aside type="tip" title="Reusing Standard Specifiers via Inheritance">
+  If your custom type formats as a string or integer and you want full
+  width/alignment/fill support (`{:>12}`) for free, inherit publicly from
+  `std::formatter<std::string_view>` or `std::formatter<int>` instead of
+  writing `parse()` manually, and delegate inside `format()`.
+</Aside>
