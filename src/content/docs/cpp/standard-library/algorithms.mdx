@@ -16,13 +16,13 @@ The `<algorithm>` header provides generic, type-safe operations over iterator ra
 
 Hand-written sorting, selection, and binary-search loops are easy to get subtly wrong (off-by-one midpoints, integer overflow in `(lo + hi) / 2`, quadratic worst-case pivots) and obscure intent. `<algorithm>` encodes exact complexity guarantees and edge-case handling in a single call:
 
-| Algorithm | What It Does | Complexity | Notes |
-| :--- | :--- | :--- | :--- |
-| `std::sort(first, last)` | Sorts `[first, last)` in-place | `O(N log N)` | Requires random-access iterators; not stable |
-| `std::find_if(first, last, pred)` | Finds first element where `pred(x)` is `true` | `O(N)` | Works on input iterators; returns `last` if absent |
-| `std::lower_bound(first, last, val)` | First element where `*it >= val` (`!(*it < val)`) | `O(log N)` comparisons | Range must be sorted/partitioned; `O(N)` steps on non-random-access iterators |
-| `std::partition(first, last, pred)` | Moves all `pred(x) == true` elements before `false` | `O(N)` | Returns iterator to first `false` element; not stable |
-| `std::nth_element(first, nth, last)` | Places the sorted `nth` element at `*nth` | `O(N)` average | Elements before `nth` are `<= *nth`; neither half is sorted |
+| Algorithm                            | What It Does                                        | Complexity             | Notes                                                                         |
+| :----------------------------------- | :-------------------------------------------------- | :--------------------- | :---------------------------------------------------------------------------- |
+| `std::sort(first, last)`             | Sorts `[first, last)` in-place                      | `O(N log N)`           | Requires random-access iterators; not stable                                  |
+| `std::find_if(first, last, pred)`    | Finds first element where `pred(x)` is `true`       | `O(N)`                 | Works on input iterators; returns `last` if absent                            |
+| `std::lower_bound(first, last, val)` | First element where `*it >= val` (`!(*it < val)`)   | `O(log N)` comparisons | Range must be sorted/partitioned; `O(N)` steps on non-random-access iterators |
+| `std::partition(first, last, pred)`  | Moves all `pred(x) == true` elements before `false` | `O(N)`                 | Returns iterator to first `false` element; not stable                         |
+| `std::nth_element(first, nth, last)` | Places the sorted `nth` element at `*nth`           | `O(N)` average         | Elements before `nth` are `<= *nth`; neither half is sorted                   |
 
 <Aside type="note" title="Check Equivalence With std::lower_bound">
   `std::binary_search` only returns a `bool`. When you need the matching element's position, call `std::lower_bound` and verify equivalence in one extra comparison (`it != end && !(val < *it)`).

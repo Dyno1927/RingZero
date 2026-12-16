@@ -6,144 +6,41 @@ description: "Plain-English guide to custom allocators, std::pmr::monotonic_buff
 import { Aside } from "@astrojs/starlight/components";
 import Term from "../../../../components/Term.astro";
 
-Beyond `std::unique_ptr` and `std::shared_ptr`, `<memory>` (alongside `<memory_resource>` and `<new>`) controls how raw bytes become live C++ objects.
+## Layer 1: The Plain-English Mental Model
 
----
+Every `std::vector` or `std::string` normally asks the OS heap (`malloc`/`new`) for memory. That's flexible, but slow in tight loops.
 
-## Layer 1: Plain-English Guide
+`std::pmr::monotonic_buffer_resource` (C++17) lets you give containers a **pre-allocated stack buffer**. Allocations become a single pointer bump—zero heap calls, zero fragmentation.
 
-### Why Custom Allocators Exist
-
-General-purpose allocators like `malloc` and `new` have to handle arbitrary allocation sizes from any thread at any time. In tight loops or per-frame workloads, that generality has real costs:
-
-- **Synchronization & metadata overhead:** Global heap allocators often acquire locks or traverse thread-local freelists and size-class bins on every request.
-- **Memory fragmentation & poor locality:** Repeatedly allocating and freeing varying sizes scatters objects across pages, hurting <Term id="cache-line" /> utilization.
-
-Custom allocators trade generality for speed by pre-allocating a contiguous block and handing out slices with minimal bookkeeping.
-
-### `std::pmr::monotonic_buffer_resource`
-
-Traditional `std::allocator<T>` bakes the allocator into the container's static type (`std::vector<int, MyAlloc<int>> != std::vector<int>`). C++17's polymorphic memory resources (`<memory_resource>`) wrap a `std::pmr::memory_resource*` inside `std::pmr::polymorphic_allocator<T>` so containers keep a uniform type like `std::pmr::vector<int>`.
-
-`std::pmr::monotonic_buffer_resource` is a fast **bump allocator** (arena):
-
-- **O(1) allocation:** It keeps a single cursor inside a buffer, aligns it, and bumps it forward.
-- **No-op deallocation:** `deallocate()` does nothing; all memory is reclaimed at once when the resource is destroyed or `release()` is called.
-- **Zero heap allocations:** Back it with a stack `std::byte` array and pass `std::pmr::null_memory_resource()` as the upstream fallback so out-of-memory throws `std::bad_alloc` instead of silently hitting the global heap. Not thread-safe.
-
-### Minimal Example: `std::pmr::vector<int>` on a Stack Buffer
+### Minimal Runnable Example
 
 ```cpp
+#include <array>
 #include <cstddef>
 #include <iostream>
 #include <memory_resource>
 #include <vector>
 
 int main() {
-    alignas(std::max_align_t) std::byte stackBuf[256]{};
-    std::pmr::monotonic_buffer_resource pool{
-        stackBuf, sizeof(stackBuf), std::pmr::null_memory_resource()};
+    std::array<std::byte, 1024> stackBuf;
+    std::pmr::monotonic_buffer_resource pool(
+        stackBuf.data(), stackBuf.size(), std::pmr::null_memory_resource());
 
-    // Declared AFTER `pool` so `nums` is destroyed before `pool`.
-    std::pmr::vector<int> nums{&pool};
-    nums.reserve(8);
-    for (int i = 0; i < 8; ++i) {
-        nums.push_back(i * 10);
-    }
+    std::pmr::vector<int> nums(&pool);
+    for (int i = 0; i < 10; ++i) nums.push_back(i * 2);
 
-    for (int n : nums) {
-        std::cout << n << ' ';
-    }
-    std::cout << '\n';
-    return 0;
+    std::cout << "Count: " << nums.size() << '\n';
 }
 ```
 
-### Common Mistakes
+### Common Beginner Mistakes
 
-<Aside type="danger" title="Container Outliving Its Resource">
-  C++ destroys local variables in **reverse** order of declaration. If you
-  declare `std::pmr::vector<int>` *before* `monotonic_buffer_resource`, or
-  return a `pmr::vector` backed by a local stack buffer, `pool` (and `stackBuf`)
-  dies first. When the vector later accesses or destroys its storage, it reads
-  dangling memory—triggering <Term id="ub" />.
-</Aside>
-
-- **Forgetting upstream fallback:** Omitting `std::pmr::null_memory_resource()` defaults upstream to `std::pmr::get_default_resource()`, causing silent heap allocations once the stack buffer fills up.
-- **Expecting allocator propagation on copy:** `std::pmr::polymorphic_allocator` does not propagate on copy construction or assignment; copying a stack-backed `pmr::vector` uses `get_default_resource()` instead.
+1. **Letting a `pmr::vector` outlive its `memory_resource`:** If `pool` is destroyed while `nums` still holds pointers to it, `nums`'s destructor will read freed memory (<Term id="ub" />). Always declare `pool` _before_ the containers that use it.
 
 ---
 
-## Layer 2: Systems Internals
+## Layer 2: Systems & Under-the-Hood Internals
 
-### Raw Storage Lifetimes
-
-Aligned raw bytes (`alignas(T) std::byte buf[sizeof(T)]` or `::operator new`) provide storage, **not** a live `T` object. Reading or writing through `reinterpret_cast<T*>(buf)` before starting an object's lifetime is <Term id="ub" />.
-
-- **`std::construct_at(T* p, Args&&... args)` (`<memory>`, C++20, `constexpr`):** Placement-constructs a `T` at `p`, starting its lifetime and returning `p`.
-- **`std::destroy_at(T* p)` (`<memory>`, C++17, `constexpr` in C++20):** Calls `p->~T()` (or destroys bounded array elements in reverse order in C++20) without freeing storage. Calling it on unconstructed or already-destroyed storage is <Term id="ub" />.
-- **`std::uninitialized_copy(InputIt first, InputIt last, NoThrowForwardIt d_first)` (`<memory>`):** Copy-constructs elements from `[first, last)` into raw storage starting at `d_first`. Unlike a manual loop, it provides strong exception safety: if any element constructor throws, every element already constructed in the destination is destroyed before rethrowing.
-
-### `std::launder`: Pointer Provenance & Strict Aliasing
-
-In the C++ abstract machine, a pointer carries **object provenance**, not just a numeric address. If you destroy an object at `p` and placement-construct a new object at the same address, reusing the old pointer `p` is <Term id="ub" /> whenever:
-
-- The new object has a different type (strict aliasing), or
-- The type has any `const` or reference non-static data members (even when reconstructing the exact same type).
-
-Without a barrier, the optimizer may assume `const` fields never changed or devirtualize using the old object's dynamic type. `std::launder(T* p)` (`<new>`, C++17) acts as an optimization barrier returning a pointer to the currently live `T` at that address.
-
-```cpp
-#include <cstddef>
-#include <memory>
-#include <new>
-
-struct Slot {
-    const int id;
-    double value;
-};
-
-int reuseSlot() {
-    alignas(Slot) std::byte raw[sizeof(Slot)];
-    Slot* p = std::construct_at(reinterpret_cast<Slot*>(raw), Slot{1, 2.5});
-    std::destroy_at(p);
-
-    // Reconstruct in place without capturing the returned pointer:
-    ::new (static_cast<void*>(p)) Slot{2, 9.0};
-
-    // Reading p->id directly here is UB (const member + stale provenance).
-    Slot* live = std::launder(p);
-    int out = live->id;
-    std::destroy_at(live);
-    return out;
-}
-```
-
-<Aside type="caution" title="std::launder Preconditions">
-  `std::launder(p)` does not create an object. Calling it is <Term id="ub" />{" "}
-  unless a `T` is genuinely within its lifetime at that address, every byte
-  reachable through the result is reachable through `p`, and `T` is neither
-  `void` nor a function type.
-</Aside>
-
-### `std::align` and `std::assume_aligned`
-
-- **`std::align(std::size_t alignment, std::size_t size, void*& ptr, std::size_t& space)` (`<memory>`):** Finds the first address `>= ptr` aligned to `alignment` inside `space` bytes (`alignment` must be a power of two; otherwise <Term id="ub" />). On success, it advances `ptr` to the aligned address, **decrements `space` only by the alignment padding consumed** (not by `size`), and returns `ptr`. On failure, both remain unchanged and it returns `nullptr`.
-- **`std::assume_aligned<N>(T* ptr)` (`<memory>`, C++20):** Promises the optimizer that `ptr` is at least `N`-byte aligned (`N` must be a power of two, such as a SIMD register width or a 64-byte <Term id="cache-line" />). If `ptr` is not `N`-aligned at runtime, behavior is <Term id="ub" />.
-
-```cpp
-#include <cstddef>
-#include <memory>
-
-void bumpAlignAndZero(void*& cursor, std::size_t& remaining) {
-    if (void* aligned = std::align(64, sizeof(float) * 8, cursor, remaining)) {
-        auto* f = std::assume_aligned<64>(static_cast<float*>(aligned));
-        for (int i = 0; i < 8; ++i) {
-            f[i] = 0.0f;
-        }
-        // Advance cursor manually past the allocated bytes.
-        cursor = static_cast<std::byte*>(aligned) + sizeof(float) * 8;
-        remaining -= sizeof(float) * 8;
-    }
-}
-```
+- **Raw storage lifetimes:** `std::construct_at(ptr, args...)` (C++20) and `std::destroy_at(ptr)` construct and destroy objects in uninitialized `std::byte` storage without allocating.
+- **`std::launder`:** If you placement-`new` a new object over old storage at the same address, the compiler's pointer provenance rules may still assume the old object is there. `std::launder(ptr)` tells the optimizer to reload the new object's provenance.
+- **Alignment:** `std::align` advances a buffer pointer to a requested alignment; `std::assume_aligned<N>(ptr)` (C++20) hints to the optimizer that `ptr` is `N`-byte aligned for SIMD loads.

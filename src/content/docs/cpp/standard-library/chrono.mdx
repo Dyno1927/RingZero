@@ -6,184 +6,42 @@ description: "Plain-English guide to steady_clock vs system_clock, durations, ti
 import { Aside } from "@astrojs/starlight/components";
 import Term from "../../../../components/Term.astro";
 
-Most timing bugs come from mixing up two different questions: **what time does the calendar say** vs **how much time just passed**. `<chrono>` bakes that distinction into the C++ type system so mixing clocks or dropping units fails to compile instead of breaking at 3 a.m.
+## Layer 1: The Plain-English Mental Model
 
----
+`<chrono>` models time with three simple pieces:
 
-## Layer 1: Plain-English Time Models
+1. **Clock:** Which watch you are looking at (`steady_clock` for timers, `system_clock` for wall-clock dates).
+2. **Duration:** A length of time (e.g., `50ms`, `2s`).
+3. **Time Point:** A specific moment on a clock (`clock::now()`).
 
-### The 3 Building Blocks
-
-`<chrono>` splits time into three types:
-
-1. **Clock**: Which watch you are reading (`steady_clock`, `system_clock`). Every clock defines an origin (**epoch**), a native tick period, whether it can jump (`is_steady`), and `Clock::now()`.
-2. **Duration** (`std::chrono::duration<Rep, Period>`): How long something takes, independent of any clock (for example, `50ms`, `2s`, or `std::chrono::nanoseconds`).
-3. **Time Point** (`std::chrono::time_point<Clock, Duration>`): One specific moment—a `Clock`'s epoch plus a `Duration` offset.
-
-Because a `time_point` represents a point and a `duration` represents a distance:
-
-- `tp2 - tp1` gives a `duration` (only valid if both points share the same `Clock`).
-- `tp + dur` and `tp - dur` give a shifted `time_point`.
-- `tp1 + tp2` is a compile error—adding two timestamps makes no physical sense.
-
----
-
-### `steady_clock` vs `system_clock`
-
-| Clock | What it tracks | Can jump backward? | Use for |
-| :--- | :--- | :--- | :--- |
-| `std::chrono::steady_clock` | Monotonic elapsed ticks (`is_steady == true`) | **No** | Timeouts, benchmarks, frame pacing, backoff timers |
-| `std::chrono::system_clock` | Wall-clock calendar time (`1970-01-01` Unix epoch) | **Yes** (NTP steps, VM resume, manual edits) | Log timestamps, file records, human dates |
-
-`steady_clock`'s epoch is **implementation-defined** (often machine boot time), so never save a `steady_clock::time_point` to disk or send it over the network. Only subtract two `steady_clock` timestamps captured in the same process run.
-
----
-
-### `duration_cast` vs Implicit Conversion
-
-`<chrono>` allows **implicit conversions only when no precision is lost**:
-
-- **Coarser to finer (implicit, lossless)**: `seconds` -> `milliseconds` multiplies by `1000`. Zero truncation is possible, so it converts automatically.
-- **Finer to coarser (explicit cast required)**: `milliseconds` -> `seconds` can drop fractional milliseconds. The compiler rejects implicit conversion; use `std::chrono::duration_cast` (truncates toward zero) or C++17 `floor`/`ceil`/`round`.
-
-```cpp
-#include <chrono>
-
-int main() {
-    using namespace std::chrono_literals;
-
-    std::chrono::seconds twoSec = 2s;
-    std::chrono::milliseconds ms = twoSec; // OK: coarser -> finer (2000ms)
-
-    // std::chrono::seconds bad = 1500ms;  // Compile error: finer -> coarser loses precision
-    auto truncated = std::chrono::duration_cast<std::chrono::seconds>(1500ms); // 1s
-    auto negTrunc  = std::chrono::duration_cast<std::chrono::seconds>(-1500ms); // -1s (toward 0)
-    auto floored   = std::chrono::floor<std::chrono::seconds>(-1500ms);         // -2s (toward -inf)
-
-    // Floating-point durations convert implicitly in both directions:
-    std::chrono::duration<double> exactSec = 1500ms; // 1.5s
-    (void)ms;
-    (void)truncated;
-    (void)negTrunc;
-    (void)floored;
-    (void)exactSec;
-}
-```
-
----
-
-### Minimal C++20 Timing Example
+### Minimal Runnable Example
 
 ```cpp
 #include <chrono>
 #include <iostream>
 #include <thread>
 
-void work() {
+int main() {
     using namespace std::chrono_literals;
-    std::this_thread::sleep_for(20ms);
-}
 
-int main() {
-    using Clock = std::chrono::steady_clock;
+    auto start = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(15ms);
+    auto end = std::chrono::steady_clock::now();
 
-    const auto t0 = Clock::now();
-    work();
-    const auto t1 = Clock::now();
-
-    const auto elapsedUs =
-        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0);
-    std::cout << "Elapsed: " << elapsedUs.count() << " us\n";
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+    std::cout << "Elapsed: " << elapsed.count() << " us\n";
 }
 ```
 
----
+### Common Beginner Mistakes
 
-### Common Mistakes
-
-<Aside type="caution">
-  **Never use `std::chrono::high_resolution_clock` or `system_clock` for benchmarks.**
-  `high_resolution_clock`'s definition is **implementation-defined**: the standard allows it to alias either `steady_clock` or `system_clock`. On Linux `libstdc++`, it aliases `system_clock` (`is_steady == false`), so an NTP clock adjustment mid-run can produce negative or wildly skewed durations. Always write `std::chrono::steady_clock` explicitly.
-</Aside>
-
-- **Using `int32_t` for nanosecond durations**: A signed 32-bit nanosecond counter overflows in ~2.15 seconds (signed integer overflow is **Undefined Behavior** in C++). Stick to standard aliases (`std::chrono::nanoseconds`, `microseconds`, `milliseconds`), which guarantee at least 64-bit signed integers.
-- **Expecting `sleep_for(1ms)` to wake in 1 ms**: OS scheduler ticks, wakeup latency, and timer slack mean `sleep_for` only guarantees sleeping *at least* the requested duration (often overshooting by tens of microseconds or several milliseconds under load).
+1. **Using `system_clock` for timeouts/benchmarks:** `system_clock` is wall-clock time and can jump backward if NTP syncs. Always use `steady_clock` for intervals.
+2. **Using `high_resolution_clock`:** On some standard libraries it is an alias for `system_clock`, not `steady_clock`. Prefer `steady_clock`.
+3. **Forgetting `duration_cast`:** Converting coarser → finer (e.g., `seconds` → `milliseconds`) is implicit and lossless. Converting finer → coarser (e.g., `microseconds` → `seconds`) truncates, so you must use `duration_cast`.
 
 ---
 
-## Layer 2: Systems Internals
+## Layer 2: Systems & Under-the-Hood Internals
 
-### <Term id="vdso" /> vs Kernel Syscall Overhead
-
-On <Term id="posix" /> systems like Linux, `steady_clock::now()` lowers to `clock_gettime(CLOCK_MONOTONIC, &ts)`, while `system_clock::now()` lowers to `clock_gettime(CLOCK_REALTIME, &ts)`.
-
-Calling into the kernel on every timestamp would add ring-0 transition overhead (~150–1000+ ns). Instead, Linux maps a kernel-provided shared page into every process called the <Term id="vdso" /> (`__vdso_clock_gettime`):
-
-1. The kernel writes invariant TSC (`RDTSC` / `RDTSCP` on x86-64, `CNTVCT_EL0` on AArch64) calibration factors into a read-only userspace page using a seqlock.
-2. `__vdso_clock_gettime` reads the hardware cycle counter and converts ticks to nanoseconds **entirely in userspace** (~15–25 ns, zero syscall).
-3. If the active clocksource lacks userspace support (for example, HPET fallback or certain virtualized hypervisor configurations), `__vdso_clock_gettime` falls back to a full `clock_gettime` syscall.
-
-<Aside type="tip">
-  When converting a negative `duration` or pre-epoch `time_point` into a <Term id="posix" /> `struct timespec`, split seconds with `std::chrono::floor<std::chrono::seconds>(d)` rather than `duration_cast`. `duration_cast` truncates toward zero and leaves `tv_nsec` negative, which POSIX functions reject with `EINVAL`.
-</Aside>
-
----
-
-### Micro-Benchmarking Pitfalls: DCE and Compiler Barriers
-
-Wrapping fast code in `steady_clock::now()` under `-O2` or `-O3` usually measures nothing:
-
-1. **Dead-Code Elimination (DCE)**: If the result of your function is unused, the optimizer deletes the entire computation and times an empty region (`0 ns`).
-2. **Code Motion**: Without a barrier, the compiler can hoist pure work before `t0` or sink it after `t1`.
-3. **Timer Floor**: At ~15–25 ns per `now()` call, single-call timing of a 2 ns operation records clock overhead instead of your code. Batch `N` iterations inside the timed block.
-
-Using `volatile` variables keeps work alive but forces extra stack stores and loads inside the hot loop. Instead, use a register/memory sink (`doNotOptimize`) and a compiler memory barrier (`clobberMemory`). Note that `asm volatile` is a **GCC/Clang compiler extension** (non-standard C++); non-GNU compilers need a `volatile` pointer fallback.
-
-```cpp
-#include <chrono>
-#include <cstdint>
-#include <iostream>
-
-template <typename T>
-inline void doNotOptimize(const T& value) {
-#if defined(__clang__) || defined(__GNUC__)
-    // GCC/Clang extension: forces the compiler to materialize `value` without extra stores.
-    asm volatile("" : : "r,m"(value) : "memory");
-#else
-    const volatile T* sink = &value;
-    (void)sink;
-#endif
-}
-
-inline void clobberMemory() {
-#if defined(__clang__) || defined(__GNUC__)
-    // GCC/Clang extension: prevents load/store reordering across clock reads.
-    asm volatile("" : : : "memory");
-#endif
-}
-
-int main() {
-    using Clock = std::chrono::steady_clock;
-    constexpr std::size_t iters = 1'000'000;
-    std::uint64_t x = 0x9e3779b97f4a7c15ULL;
-
-    // Warmup before timing to populate caches and stabilize CPU frequency.
-    for (std::size_t i = 0; i < 10'000; ++i) {
-        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        doNotOptimize(x);
-    }
-
-    clobberMemory();
-    const auto t0 = Clock::now();
-    for (std::size_t i = 0; i < iters; ++i) {
-        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        doNotOptimize(x);
-    }
-    clobberMemory();
-    const auto t1 = Clock::now();
-
-    const double nsPerOp =
-        std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(iters);
-    std::cout << "ns/op: " << nsPerOp << '\n';
-}
-```
+- **<Term id="vdso" />:** On Linux, `steady_clock::now()` calls `clock_gettime(CLOCK_MONOTONIC)` through the kernel-mapped vDSO page in user space—avoiding a full syscall context switch.
+- **Micro-benchmarking & Dead-Code Elimination:** If you benchmark a pure calculation without using its result, `-O2` will delete the entire loop. Use an inline assembly barrier (`asm volatile("" : : "r,m"(val) : "memory")`) or print/accumulate the result.

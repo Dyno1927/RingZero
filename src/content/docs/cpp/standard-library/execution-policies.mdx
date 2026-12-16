@@ -32,11 +32,11 @@ Parallel overloads generally require **forward iterators** (or stronger, such as
 
 ### The Four Execution Policies
 
-| Policy (`std::execution::`) | Multiple Threads | Interleaved / <Term id="simd" /> | Since | Typical Use Case |
-| :-------------------------- | :--------------- | :------------------------------- | :---- | :--------------- |
-| `seq`                       | No               | No                               | C++17 | Explicit sequential baseline |
-| `par`                       | Yes              | No                               | C++17 | Coarse tasks that may lock a `std::mutex` |
-| `par_unseq`                 | Yes              | Yes                              | C++17 | Pure math/data transforms across cores + vector lanes |
+| Policy (`std::execution::`) | Multiple Threads | Interleaved / <Term id="simd" /> | Since | Typical Use Case                                                       |
+| :-------------------------- | :--------------- | :------------------------------- | :---- | :--------------------------------------------------------------------- |
+| `seq`                       | No               | No                               | C++17 | Explicit sequential baseline                                           |
+| `par`                       | Yes              | No                               | C++17 | Coarse tasks that may lock a `std::mutex`                              |
+| `par_unseq`                 | Yes              | Yes                              | C++17 | Pure math/data transforms across cores + vector lanes                  |
 | `unseq`                     | No               | Yes                              | C++20 | Single-thread <Term id="simd" /> vectorization without thread overhead |
 
 ### `std::reduce` vs `std::accumulate`

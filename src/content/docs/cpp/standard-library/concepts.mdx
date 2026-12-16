@@ -1,0 +1,35 @@
+---
+title: "<concepts> & Template Constraints"
+description: "Plain-English guide to C++20 concepts, requires clauses, and replacing SFINAE."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+Before C++20, passing the wrong type to a template produced pages of unreadable compiler errors. **Concepts** let you state what a template parameter _must support_ (e.g., _"must be an integer"_ or _"must be sortable"_), giving clean, 1-line errors.
+
+### Minimal Runnable Example
+
+```cpp
+#include <concepts>
+#include <iostream>
+
+template <std::integral T>
+T doubleIt(T x) {
+    return x * 2;
+}
+
+int main() {
+    std::cout << doubleIt(21) << '\n';
+    // doubleIt(3.14); // Clean compile error: double does not satisfy std::integral
+}
+```
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **Replacing <Term id="sfinae" />:** `requires` clauses and `concept` definitions replace `std::enable_if` hacks with zero runtime cost and faster compile times.
+- **Standard concepts:** `<concepts>` provides `std::integral`, `std::floating_point`, `std::same_as`, `std::convertible_to`; `<iterator>` provides `std::contiguous_iterator`.

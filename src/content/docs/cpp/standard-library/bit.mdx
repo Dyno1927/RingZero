@@ -1,0 +1,36 @@
+---
+title: "<bit> & Bitwise Primitives"
+description: "Plain-English guide to C++20 std::bit_cast, std::endian, std::popcount, and hardware bit instructions."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+`<bit>` (C++20) gives you portable, fast functions for bit-level work—counting set bits, checking powers of two, detecting endianness, and reinterpreting raw bytes safely.
+
+### Minimal Runnable Example
+
+```cpp
+#include <bit>
+#include <cstdint>
+#include <iostream>
+
+int main() {
+    float f = 1.0f;
+    auto bits = std::bit_cast<std::uint32_t>(f); // Safe type-punning (no UB)
+
+    std::cout << "IEEE-754 bits: 0x" << std::hex << bits << std::dec << '\n';
+    std::cout << "Set bits: " << std::popcount(bits) << '\n';
+    std::cout << "Is power of 2 (64): " << std::has_single_bit(64u) << '\n';
+}
+```
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **`std::bit_cast<To>(from)`:** Replaces `*(uint32_t*)&f` (which is strict-aliasing <Term id="ub" />). Compiles to a zero-cost register move (`movd` / `fmov`).
+- **Hardware instructions:** `std::popcount` lowers to `POPCNT`, `std::countl_zero` lowers to `LZCNT`/`BSR`.
+- **`std::endian::native`:** Compile-time check for `little` vs `big` endian.

@@ -14,13 +14,13 @@ import Term from "../../../../components/Term.astro";
 
 ### The Standard Streams & `std::stringstream`
 
-| Stream / Type | Header | Destination / Source | Typical Use |
-| :--- | :--- | :--- | :--- |
-| `std::cout` | `<iostream>` | Standard output (`stdout`) | Normal program output (buffered) |
-| `std::cerr` | `<iostream>` | Standard error (`stderr`) | Immediate error messages (flushed every insertion) |
-| `std::clog` | `<iostream>` | Standard error (`stderr`) | Diagnostic logging (buffered) |
-| `std::cin` | `<iostream>` | Standard input (`stdin`) | Reading formatted or line input |
-| `std::stringstream` | `<sstream>` | In-memory `std::string` | Parsing tokens or building formatted strings without OS I/O |
+| Stream / Type       | Header       | Destination / Source       | Typical Use                                                 |
+| :------------------ | :----------- | :------------------------- | :---------------------------------------------------------- |
+| `std::cout`         | `<iostream>` | Standard output (`stdout`) | Normal program output (buffered)                            |
+| `std::cerr`         | `<iostream>` | Standard error (`stderr`)  | Immediate error messages (flushed every insertion)          |
+| `std::clog`         | `<iostream>` | Standard error (`stderr`)  | Diagnostic logging (buffered)                               |
+| `std::cin`          | `<iostream>` | Standard input (`stdin`)   | Reading formatted or line input                             |
+| `std::stringstream` | `<sstream>`  | In-memory `std::string`    | Parsing tokens or building formatted strings without OS I/O |
 
 `std::istringstream` (read-only) and `std::ostringstream` (write-only) specialize `std::stringstream` when you only need one direction.
 
@@ -129,7 +129,7 @@ Separately, `std::cin` is tied to `&std::cout` by default (`std::cin.tie() == &s
 
 Both `std::cerr` and `std::clog` write to standard error (file descriptor `2` on <Term id="posix" />), but their buffering policies differ:
 
-| Stream | `unitbuf` Flag | Buffering Behavior | Syscall Pattern |
-| :--- | :--- | :--- | :--- |
-| `std::cerr` | Set (`true`) | Unit-buffered: flushes its buffer at the end of every insertion operation | One `write(2)` per formatted insertion chain/step; survives immediate `std::abort()` |
+| Stream      | `unitbuf` Flag  | Buffering Behavior                                                            | Syscall Pattern                                                                           |
+| :---------- | :-------------- | :---------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------- |
+| `std::cerr` | Set (`true`)    | Unit-buffered: flushes its buffer at the end of every insertion operation     | One `write(2)` per formatted insertion chain/step; survives immediate `std::abort()`      |
 | `std::clog` | Clear (`false`) | Fully buffered: accumulates bytes until buffer full, `flush()`, or clean exit | Batched `write(2)` calls; buffered lines can be lost on abrupt crash (`SIGSEGV`, `abort`) |

@@ -27,14 +27,14 @@ import Term from "../../../../components/Term.astro";
 
 Inside `{...}`, a colon `:` introduces an optional format specification (`[fill][align][sign][#][0][width][.precision][type]`):
 
-| Specifier | Meaning | Example Input | Output |
-| :--- | :--- | :--- | :--- |
-| `{}` | Default formatting | `42` | `"42"` |
-| `{:x}` / `{:#x}` | Lowercase hex / with `0x` prefix | `255` | `"ff"` / `"0xff"` |
-| `{:08X}` | Uppercase hex, zero-padded to width 8 | `0x1a` | `"0000001A"` |
-| `{:.2f}` | Fixed-point float, 2 decimal places | `3.14159` | `"3.14"` |
-| `{:>10}` | Right-aligned in a 10-char field | `"hi"` | `"        hi"` |
-| `{:*^8}` | Center-aligned, `*` fill, width 8 | `"ok"` | `"***ok***"` |
+| Specifier        | Meaning                               | Example Input | Output            |
+| :--------------- | :------------------------------------ | :------------ | :---------------- |
+| `{}`             | Default formatting                    | `42`          | `"42"`            |
+| `{:x}` / `{:#x}` | Lowercase hex / with `0x` prefix      | `255`         | `"ff"` / `"0xff"` |
+| `{:08X}`         | Uppercase hex, zero-padded to width 8 | `0x1a`        | `"0000001A"`      |
+| `{:.2f}`         | Fixed-point float, 2 decimal places   | `3.14159`     | `"3.14"`          |
+| `{:>10}`         | Right-aligned in a 10-char field      | `"hi"`        | `"        hi"`    |
+| `{:*^8}`         | Center-aligned, `*` fill, width 8     | `"ok"`        | `"***ok***"`      |
 
 ### Writing into Existing Buffers with `std::format_to`
 
@@ -43,7 +43,10 @@ Inside `{...}`, a colon `:` introduces an optional format specification (`[fill]
 - Pass `std::back_inserter(buf)` to append directly into an existing `std::string` or `std::vector<char>` without creating a temporary string.
 - Pass a `char*` pointer to write directly into a raw buffer (returns the `char*` one past the last written byte).
 
-<Aside type="caution" title="std::format_to Does Not Bounds-Check or Null-Terminate">
+<Aside
+  type="caution"
+  title="std::format_to Does Not Bounds-Check or Null-Terminate"
+>
   Writing past the end of a raw `char*` array with `std::format_to` is{" "}
   <Term id="ub" />. It also does **not** write a trailing `'\0'`. For fixed-size
   arrays, use `std::format_to_n` (covered in Layer 2).

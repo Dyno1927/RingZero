@@ -179,8 +179,12 @@ export default defineConfig({
               collapsed: true,
               items: [
                 {
-                  label: "<iostream> & Formatting",
+                  label: "<iostream> & Stream Buffering",
                   slug: "cpp/standard-library/iostream",
+                },
+                {
+                  label: "<format> & Type-Safe Formatting",
+                  slug: "cpp/standard-library/format",
                 },
                 {
                   label: "Lambdas & Captures",
@@ -203,8 +207,12 @@ export default defineConfig({
                   slug: "cpp/standard-library/span",
                 },
                 {
-                  label: "<algorithm> & Execution Policies",
+                  label: "<algorithm> & Searching/Sorting",
                   slug: "cpp/standard-library/algorithms",
+                },
+                {
+                  label: "<execution> & Parallel Algorithms",
+                  slug: "cpp/standard-library/execution-policies",
                 },
                 {
                   label: "<chrono> & Time Models",
@@ -235,12 +243,24 @@ export default defineConfig({
                   slug: "cpp/standard-library/memory",
                 },
                 {
-                  label: "<string> & <charconv>",
-                  slug: "cpp/standard-library/strings-and-charconv",
+                  label: "std::string & SSO Internals",
+                  slug: "cpp/standard-library/string",
                 },
                 {
-                  label: "<type_traits>, <concepts> & <bit>",
-                  slug: "cpp/standard-library/type-traits-and-concepts",
+                  label: "<charconv> & Zero-Alloc Parsing",
+                  slug: "cpp/standard-library/charconv",
+                },
+                {
+                  label: "<type_traits> & Compile-Time Checks",
+                  slug: "cpp/standard-library/type-traits",
+                },
+                {
+                  label: "<concepts> & Template Constraints",
+                  slug: "cpp/standard-library/concepts",
+                },
+                {
+                  label: "<bit> & Bitwise Primitives",
+                  slug: "cpp/standard-library/bit",
                 },
                 {
                   label: "<ranges> & Lazy Views",

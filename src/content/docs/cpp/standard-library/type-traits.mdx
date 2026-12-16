@@ -1,0 +1,40 @@
+---
+title: "<type_traits> & Compile-Time Checks"
+description: "Plain-English guide to std::is_trivially_copyable, if constexpr, and compile-time type introspection."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+## Layer 1: The Plain-English Mental Model
+
+`<type_traits>` lets you ask the compiler questions about a type at compile time—like _"is `T` an integer?"_ or _"is `T` safe to `memcpy`?"_—and branch on the answer with `if constexpr`.
+
+### Minimal Runnable Example
+
+```cpp
+#include <iostream>
+#include <type_traits>
+
+template <typename T>
+void describe(const T&) {
+    if constexpr (std::is_integral_v<T>) {
+        std::cout << "Integer type\n";
+    } else if constexpr (std::is_floating_point_v<T>) {
+        std::cout << "Floating-point type\n";
+    } else {
+        std::cout << "Other type\n";
+    }
+}
+
+int main() {
+    describe(42);
+    describe(3.14);
+}
+```
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **`std::is_trivially_copyable_v<T>`:** True if `T` can be safely copied byte-for-byte with `std::memcpy` (no custom copy constructor/destructor). Essential for serialization and ring buffers.
+- **`std::is_nothrow_move_constructible_v<T>`:** `std::vector` checks this trait during reallocation—if `false`, it falls back to copying instead of moving.
