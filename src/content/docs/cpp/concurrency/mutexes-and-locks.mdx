@@ -1,0 +1,54 @@
+---
+title: "Mutexes, Locks & Condition Variables"
+description: "Plain-English guide to std::mutex, std::scoped_lock, std::unique_lock, std::condition_variable, and avoiding deadlocks."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+When two threads read and write the same variable at the same time, you get a **data race** (<Term id="ub" />). A `std::mutex` (mutual exclusion) acts like a bathroom key: only one thread can hold it at a time.
+
+Never call `.lock()` and `.unlock()` manually. Use RAII lock guards:
+
+- `std::scoped_lock` (C++17): locks one or multiple mutexes safely and unlocks on scope exit.
+- `std::unique_lock`: like `scoped_lock`, but can be unlocked early or used with `std::condition_variable`.
+
+### Minimal Runnable Example
+
+```cpp
+#include <iostream>
+#include <mutex>
+#include <thread>
+
+std::mutex mtx;
+int sharedCounter = 0;
+
+void increment(int times) {
+    for (int i = 0; i < times; ++i) {
+        std::scoped_lock lock(mtx);
+        ++sharedCounter;
+    }
+}
+
+int main() {
+    std::jthread t1(increment, 10000);
+    std::jthread t2(increment, 10000);
+    t1.join();
+    t2.join();
+    std::cout << "Total: " << sharedCounter << '\n'; // Always 20000
+}
+```
+
+### Common Beginner Mistakes
+
+1. **Deadlock (lock-order inversion):** Thread A locks `m1` then `m2`, while Thread B locks `m2` then `m1`. Fix: always use `std::scoped_lock lock(m1, m2)` which uses a deadlock-avoidance algorithm.
+2. **Spurious wakeups on `condition_variable`:** Always pass a predicate to `cv.wait(lock, []{ return ready; })` instead of calling `cv.wait(lock)` bare.
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **Futex (Fast Userspace Mutex):** On Linux, `std::mutex` uses `pthread_mutex_t` backed by `futex()`. Uncontended locks stay purely in user space (a single atomic CAS); only contended locks sleep in the kernel.
+- **Keep critical sections tiny:** Never do disk I/O, network calls, or heavy allocations while holding a mutex.

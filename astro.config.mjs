@@ -272,7 +272,14 @@ export default defineConfig({
               label: "Concurrency",
               collapsed: true,
               items: [
-                { label: "Threads & Mutexes", slug: "cpp/concurrency/threads" },
+                {
+                  label: "Threads & std::jthread",
+                  slug: "cpp/concurrency/threads",
+                },
+                {
+                  label: "Mutexes, Locks & Condition Variables",
+                  slug: "cpp/concurrency/mutexes-and-locks",
+                },
                 {
                   label: "Atomics & Memory Models",
                   slug: "cpp/concurrency/atomics",
