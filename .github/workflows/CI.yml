@@ -29,6 +29,7 @@ jobs:
         run: |
           npx prettier --check "src/**/*.{css,mdx,ts,mjs}" astro.config.mjs README.md package.json Scripts/CheckContentLinks.mjs
           npx prettier --parser html --check "src/assets/*.svg"
+          npx prettier -w .
 
       - name: Build static site
         run: npm run build
