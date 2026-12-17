@@ -1,0 +1,53 @@
+---
+title: "Control Flow & Exception Keywords"
+description: "Plain-English and systems guide to C++ branching, loops, jumps (if, switch, for, while, goto), and exception handling (try, catch, throw, noexcept)."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+Control-flow keywords decide **which code runs next**, and exception keywords handle **runtime errors** by unwinding the call stack.
+
+### Branching & Loops
+
+- `if`, `else`: conditional execution (`if constexpr` evaluates at compile time).
+- `switch`, `case`, `default`: multi-way jump on an integer or `enum` value.
+- `for`, `while`, `do`: loops (`for (auto& x : vec)` is range-based).
+- `break`, `continue`: exit a loop/switch early, or skip to the next iteration.
+- `goto`: unconditional jump to a label in the same function (mostly used in C-style cleanup or state machines).
+- `return`: exit the current function and optionally return a value.
+
+### Exceptions
+
+- `try`, `catch`, `throw`: throw an error object and catch it up the call stack.
+- `noexcept`: promises a function will **never** throw an exception.
+
+### Minimal Runnable Example
+
+```cpp
+#include <iostream>
+#include <stdexcept>
+
+int divide(int a, int b) {
+    if (b == 0) throw std::runtime_error("Division by zero");
+    return a / b;
+}
+
+int main() {
+    try {
+        std::cout << divide(10, 0) << '\n';
+    } catch (const std::exception& e) {
+        std::cout << "Caught: " << e.what() << '\n';
+    }
+}
+```
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **Zero-cost exception tables:** Modern 64-bit C++ uses table-based unwinding (`.eh_frame`). The happy path has zero runtime overhead, but throwing an exception walks unwind tables and is orders of magnitude slower than returning `std::expected`.
+- **`noexcept` & `std::vector`:** Marking move constructors `noexcept` lets `std::vector` move elements during reallocation instead of copying them. If a `noexcept` function throws anyway, `std::terminate()` is called immediately.
+- **Switch jump tables:** Dense `switch` statements compile to an $O(1)$ jump table in `.rodata` rather than chained `cmp`/`je` branches.

@@ -286,6 +286,32 @@ export default defineConfig({
                 },
               ],
             },
+            {
+              label: "Keywords",
+              collapsed: true,
+              items: [
+                {
+                  label: "Types, Qualifiers & Storage",
+                  slug: "cpp/keywords/types-and-storage",
+                },
+                {
+                  label: "Control Flow & Exceptions",
+                  slug: "cpp/keywords/control-flow-and-exceptions",
+                },
+                {
+                  label: "Classes, OOP & Memory",
+                  slug: "cpp/keywords/classes-and-oop",
+                },
+                {
+                  label: "Templates, Concepts & Compile-Time",
+                  slug: "cpp/keywords/templates-concepts-and-compile-time",
+                },
+                {
+                  label: "Casts, Coroutines & Operator Tokens",
+                  slug: "cpp/keywords/casts-operators-and-coroutines",
+                },
+              ],
+            },
           ],
         },
         {

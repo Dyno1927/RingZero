@@ -1,0 +1,55 @@
+---
+title: "Templates, Concepts & Compile-Time Keywords"
+description: "Plain-English and systems guide to template, typename, concept, requires, constexpr, consteval, constinit, static_assert, sizeof, alignof, alignas, typeid, and C++20 modules."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+These keywords run **at compile time**—generating generic code, checking constraints, inspecting sizes/alignments, and precomputing values before your program even starts.
+
+### Generics & Constraints
+
+- `template`, `typename`: define generic functions and classes.
+- `concept`, `requires` (C++20): constrain template parameters with readable requirements.
+
+### Compile-Time Evaluation & Inspection
+
+- `constexpr`: _can_ be evaluated at compile time (and at runtime if needed).
+- `consteval` (C++20): _must_ be evaluated at compile time (immediate function).
+- `constinit` (C++20): guarantees a global/static variable is initialized at compile time (avoids static initialization order fiasco).
+- `static_assert`: fails compilation with a custom message if a compile-time condition is false.
+- `sizeof`: size of a type or expression in bytes (`sizeof...(Args)` counts parameter pack elements).
+- `alignof`, `alignas`: query or force memory alignment (e.g., `alignas(64)` for a <Term id="cache-line" />).
+- `typeid`: runtime type information (RTTI) query.
+
+### C++20 Modules
+
+- `export`, `import`, `module`: C++20 module system replacing `#include` header text-pasting.
+
+### Minimal Runnable Example
+
+```cpp
+#include <concepts>
+#include <iostream>
+
+consteval int square(int x) { return x * x; }
+
+template <std::integral T>
+constexpr T add(T a, T b) { return a + b; }
+
+static_assert(square(5) == 25, "Math broke");
+
+int main() {
+    std::cout << add(10, 20) << '\n';
+}
+```
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **Zero runtime cost:** `constexpr`, `consteval`, `static_assert`, `sizeof`, and `alignof` vanish completely from the compiled binary—only their computed constants remain.
+- **`constinit` vs `constexpr`:** `constinit` variables are mutable at runtime, whereas `constexpr` variables are implicitly `const`.

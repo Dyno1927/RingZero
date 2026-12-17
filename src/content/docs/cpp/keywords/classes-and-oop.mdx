@@ -1,0 +1,49 @@
+---
+title: "Class, OOP & Memory Keywords"
+description: "Plain-English and systems guide to class, struct, union, enum, access specifiers, virtual/override/final, explicit, operator, new, and delete."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+These keywords let you **group data and behavior into types**, control who can access them, and manage heap objects.
+
+- `struct` / `class`: user-defined types (`struct` defaults to `public`, `class` defaults to `private`).
+- `union`: all members share the same memory address (prefer `std::variant`).
+- `enum` (`enum class`): named integer constants (`enum class` prevents implicit int conversion).
+- `public`, `private`, `protected`: member visibility specifiers.
+- `friend`: grants a specific external function or class access to `private` members.
+- `virtual`, `override`, `final`: enable runtime polymorphism (<Term id="vtable" />), verify overrides, and prevent further overriding.
+- `this`: pointer to the current object inside a member function.
+- `explicit`: prevents accidental implicit conversions in single-argument constructors.
+- `operator`: overloads an operator (`+`, `==`, `[]`, `()`) for your type.
+- `new`, `delete`: allocate and free raw heap objects (prefer `std::make_unique` / `std::make_shared`).
+
+### Minimal Runnable Example
+
+```cpp
+#include <iostream>
+
+class Meter {
+    double value_;
+public:
+    explicit Meter(double v) : value_(v) {}
+    double get() const { return value_; }
+    Meter operator+(const Meter& other) const { return Meter(value_ + other.value_); }
+};
+
+int main() {
+    Meter a(3.5), b(1.5);
+    std::cout << (a + b).get() << " m\n";
+}
+```
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **`new` vs `operator new`:** `new T()` both allocates raw memory (`::operator new`) _and_ runs `T`'s constructor. `delete p` runs `~T()` _and_ frees memory (`::operator delete`).
+- **Placement `new`:** `new (ptr) T(args...)` constructs an object in pre-allocated memory without allocating.
+- **`final` devirtualization:** Marking a class or method `final` lets the compiler replace indirect <Term id="vtable" /> calls with direct inlined calls.

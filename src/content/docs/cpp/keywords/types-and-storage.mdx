@@ -1,0 +1,59 @@
+---
+title: "Type, Qualifier & Storage Keywords"
+description: "Plain-English and systems guide to C++ type keywords, const/volatile/mutable, and storage duration (static, extern, thread_local, inline)."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+These keywords define **what kind of data** a variable holds, **whether it can change**, and **how long it lives** in memory.
+
+### Fundamental Types & Modifiers
+
+- `void`: no type / no return value.
+- `bool`: `true` or `false` (1 byte).
+- `char`, `signed`, `unsigned`, `short`, `int`, `long`: integer types of increasing size.
+- `char8_t`, `char16_t`, `char32_t`, `wchar_t`: Unicode / wide character types.
+- `float`, `double`: IEEE-754 floating-point numbers.
+- `auto`, `decltype`: ask the compiler to deduce a type from an expression.
+
+### Qualifiers & Storage Specifiers
+
+- `const`: cannot be modified after initialization.
+- `mutable`: allows a class member to be modified even inside a `const` method (e.g., a mutex or cache).
+- `volatile`: tells the compiler _"do not optimize away reads/writes"_ (used for hardware MMIO registers, **never** for thread synchronization).
+- `static`: inside a function, keeps value across calls; at file scope, hides symbol from other `.cpp` files; in a class, shared across all instances.
+- `extern`: declares a symbol defined in another `.cpp` file (`extern "C"` disables C++ name mangling).
+- `thread_local`: each thread gets its own private copy of the variable.
+- `inline`: allows a function or variable to be defined in a header included by multiple `.cpp` files without linker errors.
+- `typedef` / `using`: creates a type alias (`using u64 = unsigned long long;`).
+- `register`: deprecated/removed in C++17 (still reserved); ignored by modern compilers.
+
+### Minimal Runnable Example
+
+```cpp
+#include <iostream>
+
+using Counter = unsigned int;
+
+void tick() {
+    static Counter calls = 0; // Initialized once, persists across calls
+    ++calls;
+    std::cout << "Calls: " << calls << '\n';
+}
+
+int main() {
+    tick(); // 1
+    tick(); // 2
+}
+```
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **Linkage & ODR:** `static` at namespace scope gives **internal linkage** (invisible to the linker). `inline` gives **weak/mergeable linkage** so the linker deduplicates identical definitions across translation units.
+- **`thread_local` TLS:** Stored in Thread-Local Storage (`.tdata`/`.tbss` ELF sections), accessed via segment registers (`%fs:` on x86-64 Linux).
+- **`volatile` vs `std::atomic`:** `volatile` does not emit memory fences or atomic instructions—using it for cross-thread flags is a data race (<Term id="ub" />).

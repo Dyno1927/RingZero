@@ -1,0 +1,56 @@
+---
+title: "Casts, Literals, Coroutines & Operator Tokens"
+description: "Plain-English and systems guide to C++ named casts, nullptr, asm, namespace, C++20 coroutines (co_await, co_yield, co_return), and alternative operator tokens."
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Term from "../../../../components/Term.astro";
+
+## Layer 1: The Plain-English Mental Model
+
+### Named Casts (Replacing C-Style `(T)x`)
+
+- `static_cast<T>(x)`: safe compile-time conversions (e.g., `int` to `double`, base to derived when known).
+- `const_cast<T>(x)`: adds or removes `const`/`volatile` (modifying a truly `const` object is <Term id="ub" />).
+- `reinterpret_cast<T>(x)`: low-level bit/pointer reinterpretation (prefer `std::bit_cast` for values).
+- `dynamic_cast<T>(x)`: runtime-checked downcast on polymorphic classes (returns `nullptr` on failure for pointers).
+
+### Literals, Namespaces & Inline Assembly
+
+- `nullptr`: type-safe null pointer literal (`std::nullptr_t`).
+- `true`, `false`: boolean literals.
+- `namespace`, `using`: organize symbols and avoid name collisions.
+- `asm`: embed raw assembly instructions.
+
+### C++20 Coroutines
+
+- `co_await`: pause a coroutine until an async operation completes.
+- `co_yield`: produce a value and suspend (generators).
+- `co_return`: finish a coroutine and return a result.
+
+### Alternative Operator Tokens (Standard C++)
+
+C++ reserves readable keyword aliases for punctuation operators:
+`and` (`&&`), `and_eq` (`&=`), `bitand` (`&`), `bitor` (`|`), `compl` (`~`), `not` (`!`), `not_eq` (`!=`), `or` (`||`), `or_eq` (`|=`), `xor` (`^`), `xor_eq` (`^=`).
+
+### Minimal Runnable Example
+
+```cpp
+#include <iostream>
+
+int main() {
+    int a = 5;
+    double d = static_cast<double>(a) / 2;
+
+    if (d > 2.0 and d < 3.0) {
+        std::cout << "d = " << d << '\n';
+    }
+}
+```
+
+---
+
+## Layer 2: Systems & Under-the-Hood Internals
+
+- **Coroutine frames:** When a function uses `co_await`, `co_yield`, or `co_return`, the compiler transforms it into a state machine and allocates a coroutine frame (on the heap unless elided by HALO — Heap Allocation Elision Optimization).
+- **`dynamic_cast` cost:** Walks the <Term id="vtable" /> RTTI `type_info` graph at runtime; avoid in hot loops.
