@@ -7,3 +7,6 @@ node_modules/
 
 # Private
 Docs/Monetization
+
+# AI stuff
+AGENTS.md
